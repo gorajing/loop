@@ -25,7 +25,7 @@
 
 **Operational compliance notes:**
 - Both CLIs use the user's existing OAuth subscription (Claude Code Pro/Max, ChatGPT Codex). Anthropic's Claude Code policy permits ordinary individual usage; running queued review loops is in spirit-gray territory if parallelism is high. This v1 deliberately runs ONE loop at a time and caps per-task iterations.
-- A per-task `maxIterations` (default 10, configurable) is the primary spend cap. The dashboard exposes a Stop button (Task 7.2) so users can cancel mid-loop without killing the daemon.
+- The per-task `maxIterations` cap (default 10, configurable) is the only spend control. There is **no mid-loop cancellation in v1**; to stop a runaway loop, kill the daemon (`Ctrl-C`). On next startup, the in-flight task is recovered to `failed` state. This is a deliberate scope limit — proper cancellation requires AbortController wiring through subprocesses + queue + UI and is deferred.
 - Users are responsible for their own provider Terms compliance — see References at the bottom of this plan.
 
 ---
@@ -209,6 +209,10 @@ git commit -m "scaffold: package, tsconfig, vitest, gitignore"
 import { sqliteTable, text, integer } from 'drizzle-orm/sqlite-core'
 import { sql } from 'drizzle-orm'
 
+// All timestamp columns store milliseconds since epoch. This matches Date.now() used in
+// the orchestrator and event bus, so values are directly comparable across tables and
+// tasks created within the same second still order deterministically. Defaults are set
+// in code (queries.ts) rather than via SQL so we don't drift between unit systems.
 export const tasks = sqliteTable('tasks', {
   id: text('id').primaryKey(),
   title: text('title').notNull(),
@@ -217,7 +221,7 @@ export const tasks = sqliteTable('tasks', {
   // 'needs_attention' is distinct from 'done': loop exhausted maxIterations while codex still flagged issues.
   status: text('status', { enum: ['pending', 'running', 'done', 'needs_attention', 'failed', 'cancelled'] }).notNull(),
   maxIterations: integer('max_iterations').notNull().default(10),
-  createdAt: integer('created_at').notNull().default(sql`(unixepoch())`),
+  createdAt: integer('created_at').notNull(), // ms; set by createTask()
   startedAt: integer('started_at'),
   finishedAt: integer('finished_at'),
   errorMessage: text('error_message'),
@@ -232,7 +236,7 @@ export const iterations = sqliteTable('iterations', {
   codexInput: text('codex_input'),
   codexOutput: text('codex_output'),
   codexStatus: text('codex_status', { enum: ['pending', 'running', 'done', 'issues_found', 'failed'] }),
-  startedAt: integer('started_at').notNull().default(sql`(unixepoch())`),
+  startedAt: integer('started_at').notNull(), // ms; set by createIteration()
   finishedAt: integer('finished_at'),
 })
 
@@ -241,8 +245,8 @@ export const events = sqliteTable('events', {
   taskId: text('task_id').notNull().references(() => tasks.id, { onDelete: 'cascade' }),
   iterationId: text('iteration_id'),
   kind: text('kind', { enum: ['task_started', 'iteration_started', 'claude_chunk', 'codex_chunk', 'iteration_finished', 'task_finished', 'error'] }).notNull(),
-  payload: text('payload'),
-  ts: integer('ts').notNull().default(sql`(unixepoch())`),
+  payload: text('payload'), // JSON-serialized object; deserialize before emitting via SSE
+  ts: integer('ts').notNull(), // milliseconds since epoch — written by publish(), NOT sql default. Matches Date.now() used on the live bus so replay and live events are interchangeable.
 })
 
 export type Task = typeof tasks.$inferSelect
@@ -415,7 +419,7 @@ Expected: FAIL — `makeQueries` not defined.
 - [ ] **Step 3: Write src/db/queries.ts**
 
 ```typescript
-import { eq, asc } from 'drizzle-orm'
+import { eq, asc, desc } from 'drizzle-orm'
 import { nanoid } from 'nanoid'
 import type { drizzle } from 'drizzle-orm/better-sqlite3'
 import { tasks, iterations, events, type Task, type Iteration, type Event } from './schema.js'
@@ -433,6 +437,7 @@ export function makeQueries(db: Db) {
         workingDir: input.workingDir,
         status: 'pending' as const,
         maxIterations: input.maxIterations ?? config.defaultMaxIterations,
+        createdAt: Date.now(),
       }
       db.insert(tasks).values(row).run()
       return db.select().from(tasks).where(eq(tasks.id, row.id)).get()!
@@ -443,19 +448,26 @@ export function makeQueries(db: Db) {
     },
 
     listTasks(): Task[] {
-      return db.select().from(tasks).orderBy(asc(tasks.createdAt)).all()
+      // Newest-first by creation time. Tiebreak by id (text compare) for full determinism
+      // even in the rare case two tasks share a millisecond.
+      return db.select().from(tasks).orderBy(desc(tasks.createdAt), desc(tasks.id)).all()
+    },
+
+    listPendingTaskIds(): string[] {
+      // Used at startup to requeue tasks that were filed but never picked up.
+      return db.select({ id: tasks.id }).from(tasks).where(eq(tasks.status, 'pending')).orderBy(asc(tasks.createdAt)).all().map(r => r.id)
     },
 
     markTaskRunning(id: string) {
-      db.update(tasks).set({ status: 'running', startedAt: Math.floor(Date.now() / 1000) }).where(eq(tasks.id, id)).run()
+      db.update(tasks).set({ status: 'running', startedAt: Date.now() }).where(eq(tasks.id, id)).run()
     },
 
     markTaskFinished(id: string, status: 'done' | 'needs_attention' | 'failed' | 'cancelled', errorMessage?: string) {
-      db.update(tasks).set({ status, finishedAt: Math.floor(Date.now() / 1000), errorMessage: errorMessage ?? null }).where(eq(tasks.id, id)).run()
+      db.update(tasks).set({ status, finishedAt: Date.now(), errorMessage: errorMessage ?? null }).where(eq(tasks.id, id)).run()
     },
 
     createIteration(input: { taskId: string; index: number; claudeInput: string }): Iteration {
-      const row = { id: nanoid(12), taskId: input.taskId, index: input.index, claudeInput: input.claudeInput }
+      const row = { id: nanoid(12), taskId: input.taskId, index: input.index, claudeInput: input.claudeInput, startedAt: Date.now() }
       db.insert(iterations).values(row).run()
       return db.select().from(iterations).where(eq(iterations.id, row.id)).get()!
     },
@@ -468,12 +480,14 @@ export function makeQueries(db: Db) {
       return db.select().from(iterations).where(eq(iterations.taskId, taskId)).orderBy(asc(iterations.index)).all()
     },
 
-    appendEvent(input: { taskId: string; iterationId?: string; kind: Event['kind']; payload?: string }) {
+    appendEvent(input: { taskId: string; iterationId?: string; kind: Event['kind']; payload?: string; ts?: number }) {
+      // ts in milliseconds. Defaults to Date.now() so DB and live-bus events share a clock unit.
       db.insert(events).values({
         taskId: input.taskId,
         iterationId: input.iterationId ?? null,
         kind: input.kind,
         payload: input.payload ?? null,
+        ts: input.ts ?? Date.now(),
       }).run()
     },
 
@@ -553,9 +567,11 @@ chmod +x tests/fixtures/mock-cli.ts
 ```typescript
 import { describe, it, expect } from 'vitest'
 import { runCli } from '../../src/orchestrator/runner.js'
-import { resolve } from 'node:path'
+import { fileURLToPath } from 'node:url'
 
-const MOCK = resolve(__dirname, '../fixtures/mock-cli.ts')
+// __dirname is not defined in ESM (this project is "type": "module").
+// Derive the fixture path from import.meta.url instead.
+const MOCK = fileURLToPath(new URL('../fixtures/mock-cli.ts', import.meta.url))
 
 describe('runCli', () => {
   it('captures stdout from a successful run', async () => {
@@ -1220,19 +1236,23 @@ export interface PublishDeps {
 
 export function makePublish(deps: PublishDeps) {
   return function publishEvent(input: { taskId: string; iterationId?: string; kind: EventKind; payload?: unknown }) {
+    // Single ts captured once and used for both the DB row and the bus event,
+    // so a replayed event is byte-identical to what subscribers saw live.
+    const ts = Date.now()
     const payloadStr = input.payload === undefined ? undefined : JSON.stringify(input.payload)
     deps.queries.appendEvent({
       taskId: input.taskId,
       iterationId: input.iterationId,
       kind: input.kind,
       payload: payloadStr,
+      ts,
     })
     deps.bus.publish({
       taskId: input.taskId,
       iterationId: input.iterationId,
       kind: input.kind,
-      payload: input.payload,
-      ts: Date.now(),
+      payload: input.payload, // object form for live subscribers
+      ts,
     })
   }
 }
@@ -1384,6 +1404,26 @@ describe('runLoop', () => {
     expect(persisted).toContain('task_finished')
   })
 
+  it('writes iteration artifacts to disk even when iteration fails', async () => {
+    // Regression: prior version skipped writeIterationArtifacts on the failure return path,
+    // making failed runs un-debuggable.
+    const { existsSync, readFileSync } = await import('node:fs')
+    const { join } = await import('node:path')
+    const { deps, queries, loopsDir } = makeHarness({
+      claude: () => 'i did some work',
+      codex: () => 'unused',
+    })
+    deps.runCodex = async () => ({ exitCode: 1, stdout: '', stderr: 'codex auth failed', durationMs: 1, timedOut: false })
+    const task = queries.createTask({ title: 't', prompt: 'x', workingDir: '/tmp' })
+    const result = await runLoop(task.id, deps)
+    expect(result.status).toBe('failed')
+    expect(existsSync(join(loopsDir, task.id, '00-claude-input.md'))).toBe(true)
+    expect(existsSync(join(loopsDir, task.id, '00-claude-output.md'))).toBe(true)
+    expect(readFileSync(join(loopsDir, task.id, '00-claude-output.md'), 'utf8')).toBe('i did some work')
+    expect(existsSync(join(loopsDir, task.id, '00-codex-output.md'))).toBe(true)
+    expect(readFileSync(join(loopsDir, task.id, '00-codex-output.md'), 'utf8')).toBe('(not produced)')
+  })
+
   it('passes original task and prior iterations to codex prompt builder', async () => {
     let lastCodexPrompt = ''
     const { deps, queries } = makeHarness({
@@ -1476,54 +1516,74 @@ export async function runLoop(taskId: string, deps: LoopDeps): Promise<LoopResul
       const iter = queries.createIteration({ taskId, index: i, claudeInput: claudePrompt })
       publish({ taskId, iterationId: iter.id, kind: 'iteration_started', payload: { index: i } })
 
-      const claudeResult = await runClaude({
-        prompt: claudePrompt,
-        cwd: task.workingDir,
-        onChunk: (text) => publish({ taskId, iterationId: iter.id, kind: 'claude_chunk', payload: { text } }),
-      })
-      queries.updateIteration(iter.id, { claudeOutput: claudeResult.stdout })
-      if (claudeResult.exitCode !== 0) {
-        const msg = `claude exit ${claudeResult.exitCode}: ${claudeResult.stderr.slice(0, 500)}`
-        publish({ taskId, iterationId: iter.id, kind: 'error', payload: { message: msg } })
-        queries.markTaskFinished(taskId, 'failed', msg)
-        publish({ taskId, kind: 'task_finished', payload: { status: 'failed', reason: 'cli_error' } })
-        return { status: 'failed', iterations: i, reason: 'cli_error', errorMessage: msg }
+      // Per-iteration accumulators so we can persist artifacts on ANY exit path (success or failure).
+      let claudeOutput = ''
+      let codexInput: string | undefined
+      let codexOutput: string | undefined
+      let codexStatus: 'done' | 'issues_found' | undefined
+      let iterError: string | undefined
+
+      try {
+        const claudeResult = await runClaude({
+          prompt: claudePrompt,
+          cwd: task.workingDir,
+          onChunk: (text) => publish({ taskId, iterationId: iter.id, kind: 'claude_chunk', payload: { text } }),
+        })
+        claudeOutput = claudeResult.stdout
+        queries.updateIteration(iter.id, { claudeOutput })
+        if (claudeResult.exitCode !== 0) {
+          throw new Error(`claude exit ${claudeResult.exitCode}: ${claudeResult.stderr.slice(0, 500)}`)
+        }
+
+        codexInput = buildCodexPrompt({
+          task: task.prompt,
+          claudeOutput,
+          priorIterations,
+        })
+        queries.updateIteration(iter.id, { codexInput })
+
+        const codexResult = await runCodex({
+          prompt: codexInput,
+          cwd: task.workingDir,
+          onChunk: (text) => publish({ taskId, iterationId: iter.id, kind: 'codex_chunk', payload: { text } }),
+        })
+        codexOutput = codexResult.stdout
+        if (codexResult.exitCode !== 0) {
+          throw new Error(`codex exit ${codexResult.exitCode}: ${codexResult.stderr.slice(0, 500)}`)
+        }
+        codexStatus = detectCodexStatus(codexOutput)
+        queries.updateIteration(iter.id, { codexOutput, codexStatus, finishedAt: Date.now() })
+      } catch (e) {
+        iterError = e instanceof Error ? `${e.name}: ${e.message}` : String(e)
+        queries.updateIteration(iter.id, {
+          claudeOutput: claudeOutput || null,
+          codexInput: codexInput ?? null,
+          codexOutput: codexOutput ?? null,
+          codexStatus: 'failed',
+          finishedAt: Date.now(),
+        })
+      } finally {
+        // ALWAYS persist artifacts to disk, even on failure, so the user can inspect what
+        // claude/codex actually produced (or didn't) when debugging.
+        writeIterationArtifacts({
+          loopsDir, taskId, index: i,
+          claudeInput: claudePrompt,
+          claudeOutput: claudeOutput || '(not produced)',
+          codexInput: codexInput ?? '(not produced)',
+          codexOutput: codexOutput ?? '(not produced)',
+        })
       }
 
-      const codexPrompt = buildCodexPrompt({
-        task: task.prompt,
-        claudeOutput: claudeResult.stdout,
-        priorIterations,
-      })
-      queries.updateIteration(iter.id, { codexInput: codexPrompt })
-
-      const codexResult = await runCodex({
-        prompt: codexPrompt,
-        cwd: task.workingDir,
-        onChunk: (text) => publish({ taskId, iterationId: iter.id, kind: 'codex_chunk', payload: { text } }),
-      })
-      if (codexResult.exitCode !== 0) {
-        const msg = `codex exit ${codexResult.exitCode}: ${codexResult.stderr.slice(0, 500)}`
-        publish({ taskId, iterationId: iter.id, kind: 'error', payload: { message: msg } })
-        queries.markTaskFinished(taskId, 'failed', msg)
+      if (iterError) {
+        publish({ taskId, iterationId: iter.id, kind: 'error', payload: { message: iterError } })
+        publish({ taskId, iterationId: iter.id, kind: 'iteration_finished', payload: { status: 'failed' } })
+        queries.markTaskFinished(taskId, 'failed', iterError)
         publish({ taskId, kind: 'task_finished', payload: { status: 'failed', reason: 'cli_error' } })
-        return { status: 'failed', iterations: i + 1, reason: 'cli_error', errorMessage: msg }
+        return { status: 'failed', iterations: i + 1, reason: 'cli_error', errorMessage: iterError }
       }
-      const codexStatus = detectCodexStatus(codexResult.stdout)
-      queries.updateIteration(iter.id, {
-        codexOutput: codexResult.stdout,
-        codexStatus,
-        finishedAt: Math.floor(Date.now() / 1000),
-      })
-
-      writeIterationArtifacts({
-        loopsDir, taskId, index: i,
-        claudeInput: claudePrompt, claudeOutput: claudeResult.stdout,
-        codexInput: codexPrompt, codexOutput: codexResult.stdout,
-      })
 
       publish({ taskId, iterationId: iter.id, kind: 'iteration_finished', payload: { status: codexStatus } })
-      priorIterations.push({ claudeOutput: claudeResult.stdout, codexOutput: codexResult.stdout })
+      priorIterations.push({ claudeOutput, codexOutput: codexOutput! })
       i++
 
       if (codexStatus === 'done') {
@@ -1539,7 +1599,9 @@ export async function runLoop(taskId: string, deps: LoopDeps): Promise<LoopResul
     publish({ taskId, kind: 'task_finished', payload: { status: 'needs_attention', reason: 'max_iterations' } })
     return { status: 'needs_attention', iterations: i, reason: 'max_iterations', errorMessage: msg }
   } catch (e) {
-    // Catches subprocess timeouts, spawn ENOENT, disk-full on artifact write, etc.
+    // Outer catch: only reached if a non-iteration failure occurs (e.g., a thrown error
+    // OUTSIDE the per-iteration try/catch above — currently mostly unreachable but kept
+    // as a defense in case future changes add code at this scope).
     const msg = e instanceof Error ? `${e.name}: ${e.message}` : String(e)
     publish({ taskId, kind: 'error', payload: { message: msg } })
     queries.markTaskFinished(taskId, 'failed', msg)
@@ -1555,13 +1617,13 @@ export async function runLoop(taskId: string, deps: LoopDeps): Promise<LoopResul
 pnpm test tests/orchestrator/loop.test.ts
 ```
 
-Expected: PASS (7 tests).
+Expected: PASS (8 tests).
 
 - [ ] **Step 5: Commit**
 
 ```bash
 git add src/orchestrator/loop.ts src/orchestrator/publish.ts tests/orchestrator/loop.test.ts
-git commit -m "orchestrator: loop with try/catch, centralized event publish, live chunks, needs_attention status"
+git commit -m "orchestrator: loop with per-iteration try/finally, artifact persistence on failure, centralized publish, ms timestamps"
 ```
 
 ### Task 3.3: Worker queue (single-task serial)
@@ -1668,13 +1730,23 @@ function setup() {
 }
 
 describe('POST /api/tasks', () => {
+  // All POST tests below set sec-fetch-site: same-origin so the CSRF guard lets them through.
+  // Cross-origin rejection is tested separately further down.
+  const sameOriginPost = (path: string, contentType: string, body: string) =>
+    new Request(`http://127.0.0.1:4170${path}`, {
+      method: 'POST',
+      headers: {
+        'content-type': contentType,
+        'sec-fetch-site': 'same-origin',
+        'origin': 'http://127.0.0.1:4170',
+      },
+      body,
+    })
+
   it('creates a task and submits to worker (json body)', async () => {
     const { app, queries, submitted } = setup()
-    const res = await app.request('/api/tasks', {
-      method: 'POST',
-      headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ title: 'x', prompt: 'do x', workingDir: '/tmp', maxIterations: 5 }),
-    })
+    const res = await app.fetch(sameOriginPost('/api/tasks', 'application/json',
+      JSON.stringify({ title: 'x', prompt: 'do x', workingDir: '/tmp', maxIterations: 5 })))
     expect(res.status).toBe(201)
     const body = await res.json() as { id: string }
     const task = queries.getTask(body.id)
@@ -1687,11 +1759,7 @@ describe('POST /api/tasks', () => {
     // Regression: prior version assumed JSON only; HTMX forms POST as application/x-www-form-urlencoded.
     const { app, queries } = setup()
     const form = new URLSearchParams({ title: 'y', prompt: 'do y', workingDir: '/tmp', maxIterations: '7' })
-    const res = await app.request('/api/tasks', {
-      method: 'POST',
-      headers: { 'content-type': 'application/x-www-form-urlencoded' },
-      body: form.toString(),
-    })
+    const res = await app.fetch(sameOriginPost('/api/tasks', 'application/x-www-form-urlencoded', form.toString()))
     expect(res.status).toBe(201)
     const body = await res.json() as { id: string }
     const task = queries.getTask(body.id)
@@ -1703,11 +1771,7 @@ describe('POST /api/tasks', () => {
     // Regression: empty form fields submit as "" and broke z.coerce.number().
     const { app, queries } = setup()
     const form = new URLSearchParams({ title: 'z', prompt: 'do z', workingDir: '/tmp', maxIterations: '' })
-    const res = await app.request('/api/tasks', {
-      method: 'POST',
-      headers: { 'content-type': 'application/x-www-form-urlencoded' },
-      body: form.toString(),
-    })
+    const res = await app.fetch(sameOriginPost('/api/tasks', 'application/x-www-form-urlencoded', form.toString()))
     expect(res.status).toBe(201)
     const body = await res.json() as { id: string }
     const task = queries.getTask(body.id)
@@ -1716,26 +1780,53 @@ describe('POST /api/tasks', () => {
     expect(task?.maxIterations).toBeGreaterThan(0)
   })
 
-  it('rejects payload with missing fields', async () => {
+  it('rejects payload with missing fields (after passing CSRF guard)', async () => {
     const { app } = setup()
-    const res = await app.request('/api/tasks', {
+    const res = await app.fetch(sameOriginPost('/api/tasks', 'application/json',
+      JSON.stringify({ title: 'x' })))
+    expect(res.status).toBe(400)
+  })
+
+  it('rejects cross-origin POST with 403 (CSRF guard)', async () => {
+    const { app } = setup()
+    const res = await app.fetch(new Request('http://127.0.0.1:4170/api/tasks', {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        'origin': 'http://evil.example',
+        'sec-fetch-site': 'cross-site',
+      },
+      body: JSON.stringify({ title: 'x', prompt: 'p', workingDir: '/tmp' }),
+    }))
+    expect(res.status).toBe(403)
+  })
+
+  it('rejects POST with no Origin/Sec-Fetch-Site headers (programmatic but not allowlisted)', async () => {
+    // Defense against curl/other clients hitting the API without the same-origin signal.
+    const { app } = setup()
+    const res = await app.fetch(new Request('http://127.0.0.1:4170/api/tasks', {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ title: 'x' }),
-    })
-    expect(res.status).toBe(400)
+      body: JSON.stringify({ title: 'x', prompt: 'p', workingDir: '/tmp' }),
+    }))
+    expect(res.status).toBe(403)
   })
 })
 
 describe('GET /api/tasks', () => {
-  it('lists tasks newest-first by created_at', async () => {
+  it('lists tasks newest-first deterministically (no sort)', async () => {
+    // Regression: prior version stored createdAt in seconds and tests sorted to hide
+    // same-second nondeterminism. Now createdAt is ms, ordered by SQL desc.
     const { app, queries } = setup()
     queries.createTask({ title: 'a', prompt: 'p', workingDir: '/tmp' })
+    // Tiny gap to ensure distinct ms values even on fast hardware.
+    await new Promise(r => setTimeout(r, 2))
     queries.createTask({ title: 'b', prompt: 'p', workingDir: '/tmp' })
     const res = await app.request('/api/tasks')
     expect(res.status).toBe(200)
     const body = await res.json() as { tasks: Array<{ title: string }> }
-    expect(body.tasks.map(t => t.title).sort()).toEqual(['a', 'b'])
+    // Newest first, no .sort()
+    expect(body.tasks.map(t => t.title)).toEqual(['b', 'a'])
   })
 })
 
@@ -1795,7 +1886,7 @@ export function tasksRoutes(deps: { queries: Queries; submitTask: (id: string) =
     return c.json({ id: task.id }, 201)
   })
 
-  app.get('/', (c) => c.json({ tasks: deps.queries.listTasks().reverse() }))
+  app.get('/', (c) => c.json({ tasks: deps.queries.listTasks() }))
 
   app.get('/:id', (c) => {
     const id = c.req.param('id')
@@ -1815,6 +1906,7 @@ import { Hono } from 'hono'
 import type { Queries } from '../db/queries.js'
 import type { Bus } from '../events/bus.js'
 import { tasksRoutes } from './routes/tasks.js'
+import { config } from '../config.js'
 
 export interface AppDeps {
   queries: Queries
@@ -1823,8 +1915,29 @@ export interface AppDeps {
   submitTask: (id: string) => Promise<void>
 }
 
+// CSRF guard for state-changing methods. Localhost binding alone does NOT prevent
+// a malicious webpage the user has open from POSTing to http://127.0.0.1:PORT.
+// Modern browsers always send Sec-Fetch-Site; we accept only "same-origin" and "none"
+// (the latter for direct address-bar navigation, which can't initiate a non-GET).
+// As a fallback for older clients, check Origin matches our localhost URL.
+const ALLOWED_ORIGINS = new Set([
+  `http://127.0.0.1:${config.port}`,
+  `http://localhost:${config.port}`,
+])
+
+async function csrfGuard(c: any, next: any) {
+  const method = c.req.method.toUpperCase()
+  if (method === 'GET' || method === 'HEAD' || method === 'OPTIONS') return next()
+  const sfs = c.req.header('sec-fetch-site')
+  if (sfs === 'same-origin' || sfs === 'none') return next()
+  const origin = c.req.header('origin')
+  if (origin && ALLOWED_ORIGINS.has(origin)) return next()
+  return c.json({ error: 'cross-origin requests are not allowed' }, 403)
+}
+
 export function createApp(deps: AppDeps): Hono {
   const app = new Hono()
+  app.use('/api/*', csrfGuard)
   app.route('/api/tasks', tasksRoutes({ queries: deps.queries, submitTask: deps.submitTask }))
   app.get('/api/health', (c) => c.json({ ok: true }))
   return app
@@ -1837,13 +1950,13 @@ export function createApp(deps: AppDeps): Hono {
 pnpm test tests/server/routes.test.ts
 ```
 
-Expected: PASS (5 tests).
+Expected: PASS (9 tests — POST: json + form + empty maxIter + missing fields + cross-origin reject + no-headers reject; GET list; GET by id; GET 404).
 
 - [ ] **Step 5: Commit**
 
 ```bash
 git add src/server/app.ts src/server/routes/tasks.ts tests/server/routes.test.ts
-git commit -m "server: hono app + tasks REST routes"
+git commit -m "server: hono app + tasks REST routes + CSRF guard"
 ```
 
 ### Task 4.2: SSE events route
@@ -1855,14 +1968,78 @@ git commit -m "server: hono app + tasks REST routes"
 
 ```typescript
 describe('GET /api/tasks/:id/events (SSE)', () => {
-  it('streams events published to the bus for that task', async () => {
+  it('returns 404 for unknown task', async () => {
+    const { app } = setup()
+    const res = await app.request('/api/tasks/missing/events')
+    expect(res.status).toBe(404)
+  })
+
+  it('returns text/event-stream content-type', async () => {
     const { app, queries } = setup()
     const task = queries.createTask({ title: 'a', prompt: 'p', workingDir: '/tmp' })
     const res = await app.request(`/api/tasks/${task.id}/events`)
     expect(res.status).toBe(200)
     expect(res.headers.get('content-type')).toContain('text/event-stream')
-    // Note: full streaming assertion is in the e2e smoke test (Phase 6)
+    // Cancel the stream so the request handler exits.
+    res.body?.cancel()
   })
+
+  it('replays persisted events first, then delivers live events', async () => {
+    // Regression: prior version only checked headers. Real bugs (replay payload
+    // shape mismatch, no live delivery) would have passed.
+    const { app, queries, bus } = setup()
+    const task = queries.createTask({ title: 'a', prompt: 'p', workingDir: '/tmp' })
+
+    // Seed two persisted events BEFORE opening the stream.
+    queries.appendEvent({ taskId: task.id, kind: 'task_started', payload: undefined, ts: 1000 })
+    queries.appendEvent({ taskId: task.id, kind: 'iteration_started', payload: JSON.stringify({ index: 0 }), ts: 1001 })
+
+    const res = await app.request(`/api/tasks/${task.id}/events`)
+    expect(res.status).toBe(200)
+    const reader = res.body!.getReader()
+    const decoder = new TextDecoder()
+    let buffer = ''
+
+    async function readUntilEvents(targetCount: number): Promise<Array<{ event: string; data: any }>> {
+      const events: Array<{ event: string; data: any }> = []
+      while (events.length < targetCount) {
+        const { value, done } = await reader.read()
+        if (done) break
+        buffer += decoder.decode(value, { stream: true })
+        // SSE messages are separated by blank lines.
+        const blocks = buffer.split('\n\n')
+        buffer = blocks.pop() ?? ''
+        for (const block of blocks) {
+          const eventLine = block.split('\n').find(l => l.startsWith('event: '))
+          const dataLine = block.split('\n').find(l => l.startsWith('data: '))
+          if (eventLine && dataLine) {
+            events.push({
+              event: eventLine.slice('event: '.length),
+              data: JSON.parse(dataLine.slice('data: '.length)),
+            })
+          }
+        }
+      }
+      return events
+    }
+
+    // Should see the two replayed events first.
+    const replayed = await readUntilEvents(2)
+    expect(replayed[0]?.event).toBe('task_started')
+    expect(replayed[1]?.event).toBe('iteration_started')
+    expect(replayed[1]?.data.payload).toEqual({ index: 0 }) // parsed object, NOT string
+    expect(replayed[1]?.data.ts).toBe(1001)
+
+    // Now publish a live event and assert it arrives.
+    bus.publish({ taskId: task.id, kind: 'iteration_finished', payload: { status: 'done' }, ts: 9999 })
+    const live = await readUntilEvents(1)
+    expect(live[0]?.event).toBe('iteration_finished')
+    expect(live[0]?.data.payload).toEqual({ status: 'done' })
+    expect(live[0]?.data.ts).toBe(9999)
+
+    // Tidy up.
+    await reader.cancel()
+  }, 5000)
 })
 ```
 
@@ -1874,6 +2051,14 @@ import { streamSSE } from 'hono/streaming'
 import type { Queries } from '../../db/queries.js'
 import type { Bus } from '../../events/bus.js'
 
+// Canonical SSE wire shape for both replay and live: { id?, payload, ts }
+// where payload is the parsed object (NOT a JSON string). Clients always see
+// the same shape regardless of whether the event came from history or live.
+function parsePayload(raw: string | null): unknown {
+  if (raw === null) return undefined
+  try { return JSON.parse(raw) } catch { return raw }
+}
+
 export function eventsRoutes(deps: { queries: Queries; bus: Bus }) {
   const app = new Hono()
 
@@ -1883,18 +2068,24 @@ export function eventsRoutes(deps: { queries: Queries; bus: Bus }) {
     if (!task) return c.json({ error: 'not found' }, 404)
 
     return streamSSE(c, async (stream) => {
-      // Replay any persisted events first so reconnecting clients see history.
+      // Replay persisted events first so reconnecting clients see history.
       const past = deps.queries.listEvents(id)
       for (const e of past) {
-        await stream.writeSSE({ event: e.kind, data: JSON.stringify({ id: e.id, payload: e.payload, ts: e.ts }) })
+        await stream.writeSSE({
+          event: e.kind,
+          data: JSON.stringify({ id: e.id, payload: parsePayload(e.payload), ts: e.ts }),
+        })
       }
 
-      // Subscribe for live updates.
+      // Subscribe for live updates. Live payloads are already objects, so no parse needed.
       const unsub = deps.bus.subscribe(id, (e) => {
-        stream.writeSSE({ event: e.kind, data: JSON.stringify({ payload: e.payload, ts: e.ts }) }).catch(() => {})
+        stream.writeSSE({
+          event: e.kind,
+          data: JSON.stringify({ payload: e.payload, ts: e.ts }),
+        }).catch(() => {})
       })
 
-      // Keep the stream open until the client disconnects.
+      // Hold stream open until client disconnects.
       await new Promise<void>((resolve) => {
         c.req.raw.signal.addEventListener('abort', () => { unsub(); resolve() })
       })
@@ -1921,13 +2112,13 @@ app.route('/api/tasks', eventsRoutes({ queries: deps.queries, bus: deps.bus }))
 pnpm test tests/server/routes.test.ts
 ```
 
-Expected: PASS (6 tests).
+Expected: PASS (12 tests — 9 from Task 4.1 + 3 SSE: 404, content-type, replay-then-live).
 
 - [ ] **Step 5: Commit**
 
 ```bash
 git add src/server/routes/events.ts src/server/app.ts tests/server/routes.test.ts
-git commit -m "server: SSE events endpoint with replay + live subscribe"
+git commit -m "server: SSE events endpoint with replay + live subscribe + canonical wire shape"
 ```
 
 ---
@@ -1988,7 +2179,7 @@ export function taskListPartial(tasks: Task[]): string {
         <span class="font-medium">${escapeHtml(t.title)}</span>
         <span class="text-xs px-2 py-1 rounded ${STATUS_COLOR[t.status]}">${t.status}</span>
       </div>
-      <div class="text-xs text-zinc-500 mt-1">${new Date(t.createdAt * 1000).toLocaleString()}</div>
+      <div class="text-xs text-zinc-500 mt-1">${new Date(t.createdAt).toLocaleString()}</div>
     </li>`).join('')}</ul>`
 }
 
@@ -2009,7 +2200,7 @@ export function uiRoutes(deps: { queries: Queries }) {
   const app = new Hono()
 
   app.get('/', (c) => {
-    const tasks = deps.queries.listTasks().reverse()
+    const tasks = deps.queries.listTasks()
     const body = `
       <h1 class="text-2xl mb-4">Loop Dashboard</h1>
       <!--
@@ -2046,7 +2237,7 @@ export function uiRoutes(deps: { queries: Queries }) {
     return c.html(layout({ title: 'Loop Dashboard', body }))
   })
 
-  app.get('/tasks/list', (c) => c.html(taskListPartial(deps.queries.listTasks().reverse())))
+  app.get('/tasks/list', (c) => c.html(taskListPartial(deps.queries.listTasks())))
 
   return app
 }
@@ -2183,17 +2374,23 @@ const queue = createQueue()
 
 mkdirSync(config.loopsDir, { recursive: true })
 
-// Recover any tasks left in 'running' state from a previous process.
-// We can't safely resume mid-loop (subprocesses are dead), so mark them failed
-// with a clear message. Without this, the dashboard would show "running" forever.
+// --- Startup recovery ---
+// Tasks in 'running' state had their subprocess killed by the previous process death.
+// We can't safely resume mid-loop, so mark them failed.
+// Tasks in 'pending' state were filed but never picked up by the in-memory queue;
+// re-submit them so they actually run. Without this, they'd sit pending forever.
+const submitTask = async (id: string) => {
+  await queue.submit(() => runLoop(id, { queries, bus, loopsDir: config.loopsDir }))
+}
+
 for (const task of queries.listTasks()) {
   if (task.status === 'running') {
     queries.markTaskFinished(task.id, 'failed', 'Process restarted while task was running.')
   }
 }
-
-const submitTask = async (id: string) => {
-  await queue.submit(() => runLoop(id, { queries, bus, loopsDir: config.loopsDir }))
+for (const id of queries.listPendingTaskIds()) {
+  console.log(`Recovering pending task ${id} after restart`)
+  submitTask(id).catch((e) => console.error(`Failed to recover task ${id}:`, e))
 }
 
 const app = createApp({ queries, bus, loopsDir: config.loopsDir, submitTask })
