@@ -316,3 +316,44 @@ describe('GET /api/tasks/:id/events (SSE)', () => {
     await reader.cancel()
   }, 5000)
 })
+
+describe('UI routes — DNS rebinding defense', () => {
+  // Regression: UI routes used to be mounted outside the /api/* csrfGuard, so
+  // DNS rebinding could let an attacker render task data (prompts, working dirs,
+  // iteration outputs, errorMessage) under their own hostname. The fix applies the
+  // Host-header check to ALL routes via app.use('*', csrfGuard), not just /api/*.
+  it('rejects GET / with attacker Host header', async () => {
+    const { app } = setup()
+    const res = await app.fetch(new Request('http://127.0.0.1:4170/', {
+      headers: { 'host': 'attacker.example' },
+    }))
+    expect(res.status).toBe(403)
+  })
+
+  it('rejects GET /tasks/list with attacker Host header', async () => {
+    const { app } = setup()
+    const res = await app.fetch(new Request('http://127.0.0.1:4170/tasks/list', {
+      headers: { 'host': 'attacker.example' },
+    }))
+    expect(res.status).toBe(403)
+  })
+
+  it('rejects GET /tasks/:id with attacker Host header', async () => {
+    const { app, queries } = setup()
+    const task = queries.createTask({ title: 'leak-target', prompt: 'secret', workingDir: '/tmp' })
+    const res = await app.fetch(new Request(`http://127.0.0.1:4170/tasks/${task.id}`, {
+      headers: { 'host': 'attacker.example' },
+    }))
+    expect(res.status).toBe(403)
+    // Defense in depth: even if the body somehow leaks, it should not contain the prompt.
+    const body = await res.text()
+    expect(body).not.toContain('secret')
+  })
+
+  it('still serves UI to legitimate Host', async () => {
+    const { app } = setup()
+    const res = await app.fetch(sameOriginGet('/'))
+    expect(res.status).toBe(200)
+    expect(res.headers.get('content-type')).toContain('text/html')
+  })
+})

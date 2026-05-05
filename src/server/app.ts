@@ -54,16 +54,20 @@ async function csrfGuard(c: any, next: any) {
 
 export function createApp(deps: AppDeps): Hono {
   const app = new Hono()
-  app.use('/api/*', csrfGuard)
+  // csrfGuard runs on EVERY route (UI included). The Host-header DNS-rebinding check
+  // is the load-bearing protection for GET-only UI routes that expose task data
+  // (prompts, working dirs, iteration outputs, errorMessage). Without it, an attacker
+  // could DNS-rebind their domain to 127.0.0.1 and read task contents from the rendered
+  // HTML — even though POST is blocked by the same-origin/origin check below, a leak
+  // via GET is just as bad. The same-origin/origin check fires only for non-safe methods,
+  // so applying csrfGuard globally has no impact on UI GETs beyond the Host check.
+  app.use('*', csrfGuard)
   app.route('/api/tasks', tasksRoutes({
     queries: deps.queries,
     submitTask: deps.submitTask,
   }))
   app.route('/api/tasks', eventsRoutes({ queries: deps.queries, bus: deps.bus }))
   app.get('/api/health', (c) => c.json({ ok: true }))
-  // UI routes: not protected by csrfGuard (GET-only HTML pages). Host-header DNS-rebinding
-  // check applies only to /api/*. An attacker could render the UI page under their own
-  // hostname via DNS rebinding, but cannot POST tasks: /api/* is protected by csrfGuard.
   app.route('/', uiRoutes({ queries: deps.queries }))
   return app
 }
