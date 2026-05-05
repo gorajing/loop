@@ -1,6 +1,6 @@
 # Loop Dashboard Implementation Plan
 
-> **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
+> **For agentic workers (optional):** If you have the `superpowers` plugin available, use `superpowers:subagent-driven-development` (preferred) or `superpowers:executing-plans` to drive task execution with built-in checkpointing and review. If not, execute tasks linearly — each task is self-contained and the steps include exact commands and expected output. Steps use checkbox (`- [ ]`) syntax for tracking.
 
 **Goal:** Build a local web dashboard that orchestrates Claude↔Codex iterative review loops over a user's existing CLI subscriptions, with live progress visualization and persistent task history.
 
@@ -185,9 +185,12 @@ export default defineConfig({
   test: {
     environment: 'node',
     include: ['tests/**/*.test.ts'],
-    // Exclude the real-CLI smoke test from the default suite — it costs subscription
-    // tokens and requires logged-in CLIs. Run explicitly with `pnpm test:e2e`.
-    exclude: ['node_modules', 'dist', 'tests/e2e/**'],
+    // We do NOT exclude tests/e2e/** here — if we did, `pnpm test:e2e` (which targets
+    // tests/e2e) would silently match nothing. Instead, the e2e file itself self-skips
+    // via `describe.skipIf(process.env.RUN_REAL_CLI_E2E !== '1')`, so the default
+    // `pnpm test` run picks up the file but skips its describe, and `pnpm test:e2e`
+    // sets the env var so it actually executes. One mechanism, no contradiction.
+    exclude: ['node_modules', 'dist'],
     coverage: { provider: 'v8', reporter: ['text', 'html'] },
   },
 })
@@ -1856,6 +1859,18 @@ describe('queue', () => {
     const p2 = queue.submit(async () => 'second')
     await expect(p2).resolves.toBe('second')
   })
+
+  it('does NOT leak a slot when fn throws SYNCHRONOUSLY', async () => {
+    // Regression: a sync throw inside fn skipped the .finally() decrement, leaving
+    // pending permanently incremented. One bad submit would poison the queue.
+    const queue = createQueue({ capacity: 1 })
+    const bad = queue.submit(() => { throw new Error('sync boom') })
+    await expect(bad).rejects.toThrow('sync boom')
+    expect(queue.size()).toBe(0)
+    // Slot should be free again — proves the leak is gone.
+    const good = queue.submit(async () => 'ok')
+    await expect(good).resolves.toBe('ok')
+  })
 })
 ```
 
@@ -1892,7 +1907,11 @@ export function createQueue(opts: CreateQueueOpts = {}): Queue {
     submit<T>(fn: () => Promise<T>): Promise<T> {
       if (cap > 0 && pending >= cap) throw new QueueFullError(cap)
       pending++ // atomic reservation: subsequent submits in this tick see updated count
-      const next = chain.then(() => fn().finally(() => { pending-- }))
+      // CRITICAL: wrap fn in Promise.resolve().then(fn) so a SYNCHRONOUS throw inside
+      // fn becomes a rejected promise that still hits .finally(). Without this, a sync
+      // throw skips the decrement and permanently leaks a queue slot — one bad submit
+      // poisons the queue forever.
+      const next = chain.then(() => Promise.resolve().then(fn).finally(() => { pending-- }))
       chain = next.catch(() => undefined)
       return next as Promise<T>
     },
@@ -1908,13 +1927,13 @@ export function createQueue(opts: CreateQueueOpts = {}): Queue {
 pnpm test tests/worker/queue.test.ts
 ```
 
-Expected: PASS (4 tests).
+Expected: PASS (5 tests).
 
 - [ ] **Step 4: Commit**
 
 ```bash
 git add src/worker/queue.ts tests/worker/queue.test.ts
-git commit -m "worker: serial in-memory queue with atomic capacity reservation"
+git commit -m "worker: serial in-memory queue with atomic capacity reservation, sync-throw safe"
 ```
 
 ---
@@ -1952,8 +1971,9 @@ function setup(opts: { submitTaskOverride?: (id: string) => void } = {}) {
 }
 
 describe('POST /api/tasks', () => {
-  // All POST tests below set sec-fetch-site: same-origin so the CSRF guard lets them through.
-  // Cross-origin rejection is tested separately further down.
+  // All requests use a full URL targeting 127.0.0.1:4170 so the Host header matches
+  // the DNS-rebinding allowlist. POSTs additionally set sec-fetch-site: same-origin
+  // so the CSRF guard lets them through. Cross-origin rejection tested separately.
   const sameOriginPost = (path: string, contentType: string, body: string) =>
     new Request(`http://127.0.0.1:4170${path}`, {
       method: 'POST',
@@ -1961,8 +1981,15 @@ describe('POST /api/tasks', () => {
         'content-type': contentType,
         'sec-fetch-site': 'same-origin',
         'origin': 'http://127.0.0.1:4170',
+        'host': '127.0.0.1:4170',
       },
       body,
+    })
+
+  // Helper for GET requests — pass a full URL so Host header is correct.
+  const sameOriginGet = (path: string) =>
+    new Request(`http://127.0.0.1:4170${path}`, {
+      headers: { 'host': '127.0.0.1:4170' },
     })
 
   it('creates a task and submits to worker (json body)', async () => {
@@ -2034,6 +2061,20 @@ describe('POST /api/tasks', () => {
     expect(res.status).toBe(403)
   })
 
+  it('rejects request with attacker Host header (DNS rebinding defense)', async () => {
+    // DNS rebinding: attacker.com first resolves to attacker IP, victim browser
+    // loads JS, then attacker.com re-resolves to 127.0.0.1. Browser sends a
+    // request that LOOKS same-origin (URL matches) but Host header still says
+    // attacker.com. We block on Host mismatch.
+    const { app } = setup()
+    const res = await app.fetch(new Request('http://127.0.0.1:4170/api/tasks', {
+      headers: { 'host': 'attacker.example' },
+    }))
+    expect(res.status).toBe(403)
+    const body = await res.json() as { error: string }
+    expect(body.error).toMatch(/host/i)
+  })
+
   it('rejects POST with 429 when submitTask throws queue_full', async () => {
     // Atomic capacity reservation: submitTask throws QueueFullError synchronously
     // when the underlying queue is at cap. The route catches and returns 429,
@@ -2063,7 +2104,7 @@ describe('GET /api/tasks', () => {
     // Tiny gap to ensure distinct ms values even on fast hardware.
     await new Promise(r => setTimeout(r, 2))
     queries.createTask({ title: 'b', prompt: 'p', workingDir: '/tmp' })
-    const res = await app.request('/api/tasks')
+    const res = await app.fetch(sameOriginGet('/api/tasks'))
     expect(res.status).toBe(200)
     const body = await res.json() as { tasks: Array<{ title: string }> }
     // Newest first, no .sort()
@@ -2076,7 +2117,7 @@ describe('GET /api/tasks/:id', () => {
     const { app, queries } = setup()
     const task = queries.createTask({ title: 'a', prompt: 'p', workingDir: '/tmp' })
     queries.createIteration({ taskId: task.id, index: 0, claudeInput: 'go' })
-    const res = await app.request(`/api/tasks/${task.id}`)
+    const res = await app.fetch(sameOriginGet(`/api/tasks/${task.id}`))
     expect(res.status).toBe(200)
     const body = await res.json() as { task: { id: string }; iterations: unknown[] }
     expect(body.task.id).toBe(task.id)
@@ -2085,7 +2126,7 @@ describe('GET /api/tasks/:id', () => {
 
   it('returns 404 for unknown task', async () => {
     const { app } = setup()
-    const res = await app.request('/api/tasks/nope')
+    const res = await app.fetch(sameOriginGet('/api/tasks/nope'))
     expect(res.status).toBe(404)
   })
 })
@@ -2188,17 +2229,35 @@ export interface AppDeps {
   submitTask: (id: string) => void
 }
 
-// CSRF guard for state-changing methods. Localhost binding alone does NOT prevent
-// a malicious webpage the user has open from POSTing to http://127.0.0.1:PORT.
-// Modern browsers always send Sec-Fetch-Site; we accept only "same-origin" and "none"
-// (the latter for direct address-bar navigation, which can't initiate a non-GET).
-// As a fallback for older clients, check Origin matches our localhost URL.
+// CSRF guard + DNS-rebinding defense for state-changing methods.
+//
+// Two attack classes to defend against:
+//   1. Classic CSRF: a malicious webpage user has open POSTs to 127.0.0.1:PORT.
+//      Defense: check Sec-Fetch-Site / Origin against our allowlist.
+//   2. DNS rebinding: attacker.com first resolves to attacker IP (loads scripts),
+//      then re-resolves to 127.0.0.1; the browser still treats requests as
+//      same-origin (matching the URL) but they reach our service. Sec-Fetch-Site
+//      and Origin are NOT sufficient — both reflect the page URL, which would
+//      still be attacker.com. Defense: validate the HTTP Host header is a name
+//      we expect (127.0.0.1 or localhost), since DNS-rebinding requests carry
+//      the attacker's hostname in Host.
 const ALLOWED_ORIGINS = new Set([
   `http://127.0.0.1:${config.port}`,
   `http://localhost:${config.port}`,
 ])
+const ALLOWED_HOSTS = new Set([
+  `127.0.0.1:${config.port}`,
+  `localhost:${config.port}`,
+])
 
 async function csrfGuard(c: any, next: any) {
+  // Host validation runs on EVERY method (GETs too) — DNS-rebinding GETs can leak
+  // task data even if they can't mutate.
+  const host = c.req.header('host')
+  if (!host || !ALLOWED_HOSTS.has(host)) {
+    return c.json({ error: 'invalid host header (DNS rebinding defense)' }, 403)
+  }
+
   const method = c.req.method.toUpperCase()
   if (method === 'GET' || method === 'HEAD' || method === 'OPTIONS') return next()
   const sfs = c.req.header('sec-fetch-site')
@@ -2226,7 +2285,7 @@ export function createApp(deps: AppDeps): Hono {
 pnpm test tests/server/routes.test.ts
 ```
 
-Expected: PASS (10 tests — POST: json + form + empty maxIter + missing fields + cross-origin reject + no-headers reject + queue_full; GET list; GET by id; GET 404).
+Expected: PASS (11 tests — POST: json + form + empty maxIter + missing fields + cross-origin reject + no-headers reject + DNS-rebinding-host reject + queue_full; GET list; GET by id; GET 404).
 
 - [ ] **Step 5: Commit**
 
@@ -2246,14 +2305,14 @@ git commit -m "server: hono app + tasks REST routes + CSRF guard"
 describe('GET /api/tasks/:id/events (SSE)', () => {
   it('returns 404 for unknown task', async () => {
     const { app } = setup()
-    const res = await app.request('/api/tasks/missing/events')
+    const res = await app.fetch(sameOriginGet('/api/tasks/missing/events'))
     expect(res.status).toBe(404)
   })
 
   it('returns text/event-stream content-type', async () => {
     const { app, queries } = setup()
     const task = queries.createTask({ title: 'a', prompt: 'p', workingDir: '/tmp' })
-    const res = await app.request(`/api/tasks/${task.id}/events`)
+    const res = await app.fetch(sameOriginGet(`/api/tasks/${task.id}/events`))
     expect(res.status).toBe(200)
     expect(res.headers.get('content-type')).toContain('text/event-stream')
     // Cancel the stream so the request handler exits.
@@ -2270,7 +2329,7 @@ describe('GET /api/tasks/:id/events (SSE)', () => {
     queries.appendEvent({ taskId: task.id, kind: 'task_started', payload: undefined, ts: 1000 })
     queries.appendEvent({ taskId: task.id, kind: 'iteration_started', payload: JSON.stringify({ index: 0 }), ts: 1001 })
 
-    const res = await app.request(`/api/tasks/${task.id}/events`)
+    const res = await app.fetch(sameOriginGet(`/api/tasks/${task.id}/events`))
     expect(res.status).toBe(200)
     const reader = res.body!.getReader()
     const decoder = new TextDecoder()
@@ -2327,7 +2386,7 @@ describe('GET /api/tasks/:id/events (SSE)', () => {
     queries.appendEvent({ taskId: task.id, kind: 'task_started', payload: undefined, ts: 1000 })
 
     // Open SSE; immediately publish a live event before reading anything.
-    const res = await app.request(`/api/tasks/${task.id}/events`)
+    const res = await app.fetch(sameOriginGet(`/api/tasks/${task.id}/events`))
     bus.publish({ id: 9000, taskId: task.id, kind: 'iteration_started', payload: { index: 0 }, ts: 2000 })
 
     const reader = res.body!.getReader()
@@ -2459,7 +2518,7 @@ app.route('/api/tasks', eventsRoutes({ queries: deps.queries, bus: deps.bus }))
 pnpm test tests/server/routes.test.ts
 ```
 
-Expected: PASS (14 tests — 10 from Task 4.1 + 4 SSE: 404, content-type, replay-then-live, race-window).
+Expected: PASS (15 tests — 11 from Task 4.1 + 4 SSE: 404, content-type, replay-then-live, race-window).
 
 - [ ] **Step 5: Commit**
 
@@ -3191,6 +3250,7 @@ After all phases complete, verify:
 - **Chunk callback errors are logged, not propagated.** `runCli` catches throws from `onChunk` to prevent stream-handler exceptions from crashing the process. The trade-off: if `publish()` ever throws inside a chunk handler, that single chunk event is lost (visible in console, not in DB). Per-iteration outputs are persisted via separate `queries.updateIteration()` calls (NOT via chunks), so this does not corrupt task state — only the live SSE chunk stream is best-effort.
 - **No global iteration budget.** `maxIterations` caps a single task; there's no per-day/per-session aggregate. Add explicitly if you find yourself queuing repeatedly.
 - **No browser-level UI tests in v1.** Server SSE shape is tested end-to-end, but the HTMX `hx-trigger` wiring, replay-suppression script, and visual reconnect behavior are not covered by automated tests. Test manually via Phase 7.2 Step 4. Adding Playwright is a v2 task — meaningful build cost for the first pass.
+- **Tailwind loaded from Play CDN without SRI.** The Play CDN doesn't publish stable SRI-friendly hashes, and Tailwind's CSS-injection script runs in the dashboard origin. Risk: a Tailwind CDN compromise could submit tasks that spawn local CLIs. v2 should vendor Tailwind via the CLI build step (`tailwindcss -o public/app.css`) and serve from Hono. For v1, the small attack surface and dev-tool-only nature are an accepted trade-off — but if you intend to leave the dashboard running unattended on a multi-user machine, vendor Tailwind first.
 
 ---
 
