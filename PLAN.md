@@ -299,15 +299,15 @@ git commit -m "db: drizzle schema for tasks, iterations, events"
 **Files:**
 - Create: `src/db/client.ts`, `src/db/migrate.ts`, `src/config.ts`
 
-- [ ] **Step 1: Write src/config.ts**
+- [ ] **Step 1a: Write src/config-schema.ts (PURE — no side effects, safe to import in tests)**
 
 ```typescript
 import { resolve } from 'node:path'
 import { z } from 'zod'
 
-// Validate env config at boot. Without this, `Number("oops")` silently becomes NaN
-// (disabling caps), `Number("-1")` flips off the queue cap, etc. Operational safety
-// comes from these caps actually being finite positive integers.
+// Validate env config. Without this, `Number("oops")` silently becomes NaN
+// (disabling caps), `Number("-1")` flips off the queue cap, etc. Operational
+// safety relies on these caps actually being finite positive integers.
 const intInRange = (min: number, max: number) =>
   z.coerce.number().int().min(min).max(max)
 
@@ -333,8 +333,10 @@ export type AppConfig = {
   maxQueueDepth: number
 }
 
-// Pure parse function — testable in-process without spawning subprocesses.
-// Throws on invalid input; CLI bootstrap converts to a friendly process.exit(1).
+/**
+ * Pure function. Throws ZodError on invalid input. Importing this module has no
+ * side effects — safe to use from tests.
+ */
 export function parseConfig(env: NodeJS.ProcessEnv): AppConfig {
   const parsed = ConfigSchema.parse(env)
   return {
@@ -348,11 +350,22 @@ export function parseConfig(env: NodeJS.ProcessEnv): AppConfig {
     maxQueueDepth: parsed.LOOP_MAX_QUEUE_DEPTH,
   }
 }
+```
 
-// Module-level singleton for app code. Tests should call parseConfig() with a
-// custom env instead of importing this — that way they don't blow up the test
-// process on invalid env (parse errors throw).
-function loadConfigOrExit(): AppConfig {
+- [ ] **Step 1b: Write src/config.ts (runtime singleton — imported by app code)**
+
+```typescript
+import { z } from 'zod'
+import { parseConfig, type AppConfig } from './config-schema.js'
+export type { AppConfig }
+
+/**
+ * Loads config from process.env. Validates and exits on failure. This runs
+ * at module load — by the time any other module imports `config`, it's ready.
+ * Tests do NOT import this module; they import { parseConfig } from './config-schema.js'
+ * and construct their own AppConfig values.
+ */
+function load(): AppConfig {
   try {
     return parseConfig(process.env)
   } catch (e) {
@@ -366,7 +379,7 @@ function loadConfigOrExit(): AppConfig {
   }
 }
 
-export const config = loadConfigOrExit()
+export const config: AppConfig = load()
 ```
 
 - [ ] **Step 2: Write src/db/client.ts**
@@ -416,7 +429,9 @@ Create `tests/config.test.ts`:
 
 ```typescript
 import { describe, it, expect } from 'vitest'
-import { parseConfig } from '../src/config.js'
+// IMPORTANT: import from config-schema (pure), NOT from config.ts (which has
+// load-time side effects that can call process.exit on invalid env).
+import { parseConfig } from '../src/config-schema.js'
 
 // parseConfig is a pure function over an env object. Tests run in-process.
 describe('parseConfig validation', () => {
@@ -613,6 +628,13 @@ export function makeQueries(db: Db) {
       const base = db.select().from(events).where(eq(events.taskId, taskId)).orderBy(asc(events.id))
       if (sinceId === undefined) return base.all()
       return base.all().filter(e => e.id > sinceId)
+    },
+
+    maxEventIdForTask(taskId: string): number {
+      // Used by the task-detail HTML render to seed client-side lastSeenId so the
+      // suppression script knows which replayed events are "already shown".
+      const last = db.select().from(events).where(eq(events.taskId, taskId)).orderBy(desc(events.id)).limit(1).get()
+      return last?.id ?? 0
     },
   }
 }
@@ -1970,27 +1992,30 @@ function setup(opts: { submitTaskOverride?: (id: string) => void } = {}) {
   return { app, queries, submitted, bus } // bus exposed so SSE tests can publish live events
 }
 
-describe('POST /api/tasks', () => {
-  // All requests use a full URL targeting 127.0.0.1:4170 so the Host header matches
-  // the DNS-rebinding allowlist. POSTs additionally set sec-fetch-site: same-origin
-  // so the CSRF guard lets them through. Cross-origin rejection tested separately.
-  const sameOriginPost = (path: string, contentType: string, body: string) =>
-    new Request(`http://127.0.0.1:4170${path}`, {
-      method: 'POST',
-      headers: {
-        'content-type': contentType,
-        'sec-fetch-site': 'same-origin',
-        'origin': 'http://127.0.0.1:4170',
-        'host': '127.0.0.1:4170',
-      },
-      body,
-    })
+// Request helpers at MODULE scope — used by all describe blocks below.
+// (Previously declared inside one describe, which made them unavailable to siblings.)
+const sameOriginPost = (path: string, contentType: string, body: string) =>
+  new Request(`http://127.0.0.1:4170${path}`, {
+    method: 'POST',
+    headers: {
+      'content-type': contentType,
+      'sec-fetch-site': 'same-origin',
+      'origin': 'http://127.0.0.1:4170',
+      'host': '127.0.0.1:4170',
+    },
+    body,
+  })
 
-  // Helper for GET requests — pass a full URL so Host header is correct.
-  const sameOriginGet = (path: string) =>
-    new Request(`http://127.0.0.1:4170${path}`, {
-      headers: { 'host': '127.0.0.1:4170' },
-    })
+const sameOriginGet = (path: string) =>
+  new Request(`http://127.0.0.1:4170${path}`, {
+    headers: { 'host': '127.0.0.1:4170' },
+  })
+
+describe('POST /api/tasks', () => {
+  // Helpers `sameOriginPost` / `sameOriginGet` are at module scope above so all
+  // describe blocks can use them. POSTs send sec-fetch-site: same-origin so the
+  // CSRF guard lets them through; both helpers send Host: 127.0.0.1:4170 so the
+  // DNS-rebinding guard accepts them.
 
   it('creates a task and submits to worker (json body)', async () => {
     const { app, queries, submitted } = setup()
@@ -2450,9 +2475,13 @@ export function eventsRoutes(deps: { queries: Queries; bus: Bus }) {
       // are common during a chunk burst). Any live event whose id <= maxReplayedId
       // was already covered by the history drain.
       //
-      // The buffered queue is drained AFTER inReplay flips to false, with a single
-      // additional sweep, to close the gap between "history drain finished" and
-      // "live writes start". Subsequent live events go straight to the wire.
+      // The buffered queue is drained AFTER inReplay flips to false. Subsequent
+      // live events go straight to the wire.
+      //
+      // CRITICAL: the bus subscriber is registered before any awaits. A try/finally
+      // guarantees unsub() runs even if write fails or the client disconnects mid-replay.
+      // Without this, a thrown error during replay would leak the subscriber and every
+      // future event for this taskId would invoke a dead stream handler.
       let maxReplayedId = 0
       let inReplay = true
       const buffered: BusEvent[] = []
@@ -2468,33 +2497,33 @@ export function eventsRoutes(deps: { queries: Queries; bus: Bus }) {
         }
       })
 
-      const past = deps.queries.listEvents(id)
-      for (const e of past) {
-        maxReplayedId = Math.max(maxReplayedId, e.id)
-        await stream.writeSSE({
-          event: e.kind,
-          data: JSON.stringify({ id: e.id, payload: parsePayload(e.payload), ts: e.ts, replayed: true }),
-        })
-      }
-
-      // Single atomic switch: drain the buffer (skipping any id <= maxReplayedId)
-      // and disable buffering. Anything published after this point goes straight to
-      // the wire via the subscriber lambda above. The bus subscribe is single-threaded
-      // (Node EventEmitter), so this race window is closed by Node's event loop.
-      inReplay = false
-      for (const e of buffered) {
-        if (e.id > maxReplayedId) {
+      try {
+        const past = deps.queries.listEvents(id)
+        for (const e of past) {
+          maxReplayedId = Math.max(maxReplayedId, e.id)
           await stream.writeSSE({
             event: e.kind,
-            data: JSON.stringify({ id: e.id, payload: e.payload, ts: e.ts, replayed: false }),
+            data: JSON.stringify({ id: e.id, payload: parsePayload(e.payload), ts: e.ts, replayed: true }),
           })
         }
-      }
 
-      // Hold stream open until client disconnects.
-      await new Promise<void>((resolve) => {
-        c.req.raw.signal.addEventListener('abort', () => { unsub(); resolve() })
-      })
+        inReplay = false
+        for (const e of buffered) {
+          if (e.id > maxReplayedId) {
+            await stream.writeSSE({
+              event: e.kind,
+              data: JSON.stringify({ id: e.id, payload: e.payload, ts: e.ts, replayed: false }),
+            })
+          }
+        }
+
+        // Hold stream open until client disconnects.
+        await new Promise<void>((resolve) => {
+          c.req.raw.signal.addEventListener('abort', () => resolve())
+        })
+      } finally {
+        unsub()
+      }
     })
   })
 
@@ -2745,8 +2774,14 @@ import type { Task, Iteration } from '../../db/schema.js'
 import { escapeHtml } from './task-list.js'
 import { iterationPartial } from './iteration.js'
 
-export function taskDetailPartial(task: Task, iterations: Iteration[]): string {
-  return `<div hx-ext="sse" sse-connect="/api/tasks/${task.id}/events" data-task-id="${task.id}">
+export function taskDetailPartial(task: Task, iterations: Iteration[], snapshotEventId: number): string {
+  // snapshotEventId is the highest event id present in the database at render time.
+  // It seeds the client-side `lastSeenId` so the suppression script knows the page
+  // already reflects state up through that id. Replayed events with id <= snapshot
+  // (already-rendered history) get suppressed; replayed events with id > snapshot
+  // (events that fired during a disconnect gap) trigger refresh.
+  return `<div hx-ext="sse" sse-connect="/api/tasks/${task.id}/events"
+              data-task-id="${task.id}" data-snapshot-event-id="${snapshotEventId}">
     <h3 class="text-xl mb-1">${escapeHtml(task.title)}</h3>
     <div id="task-meta-${task.id}"
          hx-get="/tasks/${task.id}/meta"
@@ -2777,12 +2812,15 @@ export function taskDetailPartial(task: Task, iterations: Iteration[]): string {
     </div>
     <script>
       // Suppress only ALREADY-SEEN replayed events. Naive "suppress all replayed"
-      // breaks reconnect: if connection drops mid-task, the events that fired during
-      // the gap come back as replayed on reconnect, and a blanket suppress would
-      // leave the UI stale. Track lastSeenId; suppress replay only when id <= seen.
+      // breaks reconnect: events that fire during a disconnect come back as replayed
+      // and a blanket suppress would leave the UI stale.
+      //
+      // lastSeenId is seeded from data-snapshot-event-id so initial replays of the
+      // page's already-rendered history don't trigger redundant refreshes. Replays
+      // with id > snapshot (gap during disconnect) and live events both go through.
       (function() {
         const root = document.currentScript.parentElement;
-        let lastSeenId = 0;
+        let lastSeenId = Number(root.dataset.snapshotEventId || 0);
         ['sse:iteration_started','sse:iteration_finished','sse:task_finished'].forEach(evtName => {
           root.addEventListener(evtName, (e) => {
             try {
@@ -2818,7 +2856,9 @@ app.get('/tasks/:id', (c) => {
   const id = c.req.param('id')
   const task = deps.queries.getTask(id)
   if (!task) return c.html('<p class="text-red-400">Task not found.</p>', 404)
-  return c.html(taskDetailPartial(task, deps.queries.listIterations(id)))
+  const iterations = deps.queries.listIterations(id)
+  const snapshotEventId = deps.queries.maxEventIdForTask(id)
+  return c.html(taskDetailPartial(task, iterations, snapshotEventId))
 })
 
 app.get('/tasks/:id/iterations', (c) => {
