@@ -3,6 +3,7 @@ import type { Queries } from '../db/queries.js'
 import type { Bus } from '../events/bus.js'
 import { tasksRoutes } from './routes/tasks.js'
 import { eventsRoutes } from './routes/events.js'
+import { uiRoutes } from './routes/ui.js'
 import { config } from '../config.js'
 
 export interface AppDeps {
@@ -60,5 +61,9 @@ export function createApp(deps: AppDeps): Hono {
   }))
   app.route('/api/tasks', eventsRoutes({ queries: deps.queries, bus: deps.bus }))
   app.get('/api/health', (c) => c.json({ ok: true }))
+  // UI routes: not protected by csrfGuard (GET-only HTML pages). Host-header DNS-rebinding
+  // check applies only to /api/*. An attacker could render the UI page under their own
+  // hostname via DNS rebinding, but cannot POST tasks: /api/* is protected by csrfGuard.
+  app.route('/', uiRoutes({ queries: deps.queries }))
   return app
 }
