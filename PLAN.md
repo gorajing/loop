@@ -118,6 +118,7 @@ Edit `package.json` to:
     "start": "node dist/index.js",
     "test": "vitest run",
     "test:watch": "vitest",
+    "test:e2e": "RUN_REAL_CLI_E2E=1 vitest run tests/e2e",
     "db:generate": "drizzle-kit generate",
     "db:migrate": "tsx src/db/migrate.ts",
     "typecheck": "tsc --noEmit"
@@ -165,7 +166,9 @@ pnpm add -D typescript tsx vitest @types/node @types/better-sqlite3 drizzle-kit
 node_modules/
 dist/
 .loops/
-*.db
+# SQLite: WAL mode creates -wal and -shm sidecar files alongside the .db.
+loop-dashboard.db
+loop-dashboard.db-*
 *.db-journal
 .env
 .env.local
@@ -182,6 +185,9 @@ export default defineConfig({
   test: {
     environment: 'node',
     include: ['tests/**/*.test.ts'],
+    // Exclude the real-CLI smoke test from the default suite — it costs subscription
+    // tokens and requires logged-in CLIs. Run explicitly with `pnpm test:e2e`.
+    exclude: ['node_modules', 'dist', 'tests/e2e/**'],
     coverage: { provider: 'v8', reporter: ['text', 'html'] },
   },
 })
@@ -304,6 +310,10 @@ export const config = {
   codexBin: process.env.LOOP_CODEX_BIN ?? 'codex',
   defaultMaxIterations: Number(process.env.LOOP_MAX_ITERATIONS ?? 10),
   iterationTimeoutMs: Number(process.env.LOOP_ITERATION_TIMEOUT_MS ?? 30 * 60 * 1000),
+  // Operational backstop: refuse to queue more than N pending tasks at once.
+  // Without this, a script (or a stuck refresh button) could file unbounded work
+  // and burn the user's subscription cap quickly. See Operational Compliance Notes.
+  maxQueueDepth: Number(process.env.LOOP_MAX_QUEUE_DEPTH ?? 5),
 } as const
 ```
 
@@ -480,15 +490,18 @@ export function makeQueries(db: Db) {
       return db.select().from(iterations).where(eq(iterations.taskId, taskId)).orderBy(asc(iterations.index)).all()
     },
 
-    appendEvent(input: { taskId: string; iterationId?: string; kind: Event['kind']; payload?: string; ts?: number }) {
+    appendEvent(input: { taskId: string; iterationId?: string; kind: Event['kind']; payload?: string; ts?: number }): number {
+      // Returns the inserted row's autoincrement id so callers (publish.ts) can attach
+      // it to the bus event. Same id is used for SSE dedup (replayed + live converge).
       // ts in milliseconds. Defaults to Date.now() so DB and live-bus events share a clock unit.
-      db.insert(events).values({
+      const result = db.insert(events).values({
         taskId: input.taskId,
         iterationId: input.iterationId ?? null,
         kind: input.kind,
         payload: input.payload ?? null,
         ts: input.ts ?? Date.now(),
-      }).run()
+      }).returning({ id: events.id }).get()!
+      return result.id
     },
 
     listEvents(taskId: string, sinceId?: number): Event[] {
@@ -761,11 +774,21 @@ describe('codex prompt', () => {
     expect(p).toContain('first attempt')
   })
 
-  it('codex args invoke exec with read-only sandbox, NOT -p', () => {
+  it('codex args invoke exec with deterministic + read-only flags, NOT -p', () => {
     const args = buildCodexArgs()
-    expect(args[0]).toBe('exec')
-    expect(args).toContain('--sandbox')
-    expect(args).toContain('read-only')
+    // Subcommand present (exec is the non-interactive entry point).
+    expect(args).toContain('exec')
+    // Read-only sandbox keeps reviewer from mutating the worktree.
+    expect(args).toEqual(expect.arrayContaining(['--sandbox', 'read-only']))
+    // Determinism: ignore user/project config so review behavior doesn't drift between machines.
+    expect(args).toContain('--ephemeral')
+    expect(args).toContain('--ignore-user-config')
+    expect(args).toContain('--ignore-rules')
+    // Allow running outside git repos (e.g. tmp dir for tests).
+    expect(args).toContain('--skip-git-repo-check')
+    // Plain output for parsing.
+    expect(args).toEqual(expect.arrayContaining(['--color', 'never']))
+    // The wrong flag — `-p` would be --profile in codex, not print.
     expect(args).not.toContain('-p')
   })
 })
@@ -864,11 +887,26 @@ export function buildCodexPrompt(input: BuildCodexPromptInput): string {
 
 export function buildCodexArgs(): string[] {
   // exec: non-interactive subcommand; prompt is read from stdin (no positional arg, codex defaults to stdin).
-  // --sandbox read-only: prevent Codex from editing files. The reviewer must not mutate state.
-  // --color never: don't emit ANSI codes that would pollute output parsing.
-  // --skip-git-repo-check: codex defaults to refusing to run outside a git repo;
-  //   that's a UX guard for interactive use, not relevant when we're invoking it as a reviewer.
-  return ['exec', '--sandbox', 'read-only', '--skip-git-repo-check', '--color', 'never']
+  // Determinism flags — chosen so the same review prompt always produces a reproducible call,
+  // regardless of what the user has in ~/.codex/config.toml or project AGENTS.md/rules:
+  //   --ignore-user-config: skip ~/.codex/config.toml
+  //   --ignore-rules:       skip project rules files
+  //   --ephemeral:          don't persist this session's history into Codex's session store
+  //                         (we keep our own .loops/ artifacts; we don't want duplication)
+  // Safety:
+  //   --sandbox read-only:  prevent Codex from editing files (reviewer must not mutate state)
+  //   --skip-git-repo-check: codex normally refuses to run outside a git repo; reviewer doesn't need one
+  // Output cleanliness:
+  //   --color never:        no ANSI escape codes in stdout
+  return [
+    'exec',
+    '--sandbox', 'read-only',
+    '--ephemeral',
+    '--ignore-user-config',
+    '--ignore-rules',
+    '--skip-git-repo-check',
+    '--color', 'never',
+  ]
 }
 ```
 
@@ -1127,6 +1165,7 @@ export type EventKind =
   | 'error'
 
 export interface BusEvent {
+  id: number // DB autoincrement id; allows replay/live dedup by monotonic id
   taskId: string
   iterationId?: string
   kind: EventKind
@@ -1147,12 +1186,13 @@ describe('bus', () => {
     const received: any[] = []
     const unsub = bus.subscribe('task-1', (e) => received.push(e))
 
-    bus.publish({ taskId: 'task-1', kind: 'task_started', ts: 1 })
-    bus.publish({ taskId: 'task-2', kind: 'task_started', ts: 2 })
-    bus.publish({ taskId: 'task-1', kind: 'task_finished', ts: 3 })
+    bus.publish({ id: 1, taskId: 'task-1', kind: 'task_started', ts: 1 })
+    bus.publish({ id: 2, taskId: 'task-2', kind: 'task_started', ts: 2 })
+    bus.publish({ id: 3, taskId: 'task-1', kind: 'task_finished', ts: 3 })
 
     expect(received).toHaveLength(2)
     expect(received.map(e => e.kind)).toEqual(['task_started', 'task_finished'])
+    expect(received.map(e => e.id)).toEqual([1, 3])
     unsub()
   })
 
@@ -1161,7 +1201,7 @@ describe('bus', () => {
     const received: any[] = []
     const unsub = bus.subscribe('task-1', (e) => received.push(e))
     unsub()
-    bus.publish({ taskId: 'task-1', kind: 'task_started', ts: 1 })
+    bus.publish({ id: 1, taskId: 'task-1', kind: 'task_started', ts: 1 })
     expect(received).toHaveLength(0)
   })
 
@@ -1170,7 +1210,7 @@ describe('bus', () => {
     const a: any[] = []; const b: any[] = []
     bus.subscribe('t', (e) => a.push(e))
     bus.subscribe('t', (e) => b.push(e))
-    bus.publish({ taskId: 't', kind: 'task_started', ts: 1 })
+    bus.publish({ id: 1, taskId: 't', kind: 'task_started', ts: 1 })
     expect(a).toHaveLength(1); expect(b).toHaveLength(1)
   })
 })
@@ -1247,7 +1287,9 @@ export function makePublish(deps: PublishDeps) {
     const payloadStr = input.payload === undefined ? undefined : JSON.stringify(input.payload)
     // Conditional spread because tsconfig has exactOptionalPropertyTypes: true —
     // passing `undefined` to an optional field would be a type error.
-    deps.queries.appendEvent({
+    // appendEvent returns the inserted DB id; we attach it to the bus event so
+    // SSE subscribers can dedup live vs replayed events by monotonic id.
+    const id = deps.queries.appendEvent({
       taskId: input.taskId,
       kind: input.kind,
       ts,
@@ -1255,6 +1297,7 @@ export function makePublish(deps: PublishDeps) {
       ...(payloadStr !== undefined && { payload: payloadStr }),
     })
     deps.bus.publish({
+      id,
       taskId: input.taskId,
       kind: input.kind,
       ts,
@@ -1573,12 +1616,15 @@ export async function runLoop(taskId: string, deps: LoopDeps): Promise<LoopResul
       } finally {
         // ALWAYS persist artifacts to disk, even on failure, so the user can inspect what
         // claude/codex actually produced (or didn't) when debugging.
+        // Use `||` (not `??`): an empty string from a CLI that ran but produced nothing
+        // should also fall back to the "(not produced)" sentinel — empty stdout is
+        // operationally indistinguishable from "didn't run" for the user.
         writeIterationArtifacts({
           loopsDir, taskId, index: i,
           claudeInput: claudePrompt,
           claudeOutput: claudeOutput || '(not produced)',
-          codexInput: codexInput ?? '(not produced)',
-          codexOutput: codexOutput ?? '(not produced)',
+          codexInput: codexInput || '(not produced)',
+          codexOutput: codexOutput || '(not produced)',
         })
       }
 
@@ -1724,7 +1770,7 @@ import { makeQueries } from '../../src/db/queries.js'
 import { createBus } from '../../src/events/bus.js'
 import { createApp } from '../../src/server/app.js'
 
-function setup() {
+function setup(opts: { pendingDepth?: () => number } = {}) {
   const sqlite = new Database(':memory:')
   sqlite.pragma('foreign_keys = ON')
   const db = drizzle(sqlite, { schema })
@@ -1733,7 +1779,10 @@ function setup() {
   const bus = createBus()
   const submitted: string[] = []
   const submitTask = async (id: string) => { submitted.push(id) }
-  const app = createApp({ queries, bus, submitTask, loopsDir: '/tmp/loops-test' })
+  const app = createApp({
+    queries, bus, submitTask, loopsDir: '/tmp/loops-test',
+    pendingDepth: opts.pendingDepth ?? (() => 0),
+  })
   return { app, queries, submitted, bus } // bus exposed so SSE tests can publish live events
 }
 
@@ -1819,6 +1868,16 @@ describe('POST /api/tasks', () => {
     }))
     expect(res.status).toBe(403)
   })
+
+  it('rejects POST with 429 when queue is at depth cap', async () => {
+    // Backstop: queue cap (default 5) prevents unbounded buildup.
+    const { app } = setup({ pendingDepth: () => 999 })
+    const res = await app.fetch(sameOriginPost('/api/tasks', 'application/json',
+      JSON.stringify({ title: 'q', prompt: 'p', workingDir: '/tmp' })))
+    expect(res.status).toBe(429)
+    const body = await res.json() as { error: string }
+    expect(body.error).toBe('queue_full')
+  })
 })
 
 describe('GET /api/tasks', () => {
@@ -1878,10 +1937,25 @@ const CreateBody = z.object({
   ),
 })
 
-export function tasksRoutes(deps: { queries: Queries; submitTask: (id: string) => Promise<void> }) {
+export interface TasksRoutesDeps {
+  queries: Queries
+  submitTask: (id: string) => Promise<void>
+  pendingDepth: () => number // queue.size() — used for backpressure
+  maxQueueDepth: number
+}
+
+export function tasksRoutes(deps: TasksRoutesDeps) {
   const app = new Hono()
 
   app.post('/', async (c) => {
+    // Backpressure: refuse to enqueue once the pending queue is full. Stops scripts
+    // (or stuck-refresh-button clicks) from filing unbounded work and burning subscription caps.
+    if (deps.pendingDepth() >= deps.maxQueueDepth) {
+      return c.json({
+        error: 'queue_full',
+        message: `Max ${deps.maxQueueDepth} pending tasks. Wait for the in-flight loop to finish (or raise LOOP_MAX_QUEUE_DEPTH).`,
+      }, 429)
+    }
     // Accept either application/json (programmatic) or application/x-www-form-urlencoded (HTMX form).
     const ctype = c.req.header('content-type') ?? ''
     const raw = ctype.includes('json')
@@ -1921,6 +1995,7 @@ export interface AppDeps {
   bus: Bus
   loopsDir: string
   submitTask: (id: string) => Promise<void>
+  pendingDepth: () => number // exposed by the worker queue, used for backpressure
 }
 
 // CSRF guard for state-changing methods. Localhost binding alone does NOT prevent
@@ -1946,7 +2021,12 @@ async function csrfGuard(c: any, next: any) {
 export function createApp(deps: AppDeps): Hono {
   const app = new Hono()
   app.use('/api/*', csrfGuard)
-  app.route('/api/tasks', tasksRoutes({ queries: deps.queries, submitTask: deps.submitTask }))
+  app.route('/api/tasks', tasksRoutes({
+    queries: deps.queries,
+    submitTask: deps.submitTask,
+    pendingDepth: deps.pendingDepth,
+    maxQueueDepth: config.maxQueueDepth,
+  }))
   app.get('/api/health', (c) => c.json({ ok: true }))
   return app
 }
@@ -1958,7 +2038,7 @@ export function createApp(deps: AppDeps): Hono {
 pnpm test tests/server/routes.test.ts
 ```
 
-Expected: PASS (9 tests — POST: json + form + empty maxIter + missing fields + cross-origin reject + no-headers reject; GET list; GET by id; GET 404).
+Expected: PASS (10 tests — POST: json + form + empty maxIter + missing fields + cross-origin reject + no-headers reject + queue_full; GET list; GET by id; GET 404).
 
 - [ ] **Step 5: Commit**
 
@@ -2039,8 +2119,8 @@ describe('GET /api/tasks/:id/events (SSE)', () => {
     expect(replayed[1]?.data.payload).toEqual({ index: 0 }) // parsed object, NOT string
     expect(replayed[1]?.data.ts).toBe(1001)
 
-    // Now publish a live event (ts > maxReplayedTs) and assert it arrives.
-    bus.publish({ taskId: task.id, kind: 'iteration_finished', payload: { status: 'done' }, ts: 9999 })
+    // Now publish a live event with an id higher than anything replayed and assert it arrives.
+    bus.publish({ id: 999, taskId: task.id, kind: 'iteration_finished', payload: { status: 'done' }, ts: 9999 })
     const live = await readUntilEvents(1)
     expect(live[0]?.event).toBe('iteration_finished')
     expect(live[0]?.data.payload).toEqual({ status: 'done' })
@@ -2060,7 +2140,7 @@ describe('GET /api/tasks/:id/events (SSE)', () => {
 
     // Open SSE; immediately publish a live event before reading anything.
     const res = await app.request(`/api/tasks/${task.id}/events`)
-    bus.publish({ taskId: task.id, kind: 'iteration_started', payload: { index: 0 }, ts: 2000 })
+    bus.publish({ id: 9000, taskId: task.id, kind: 'iteration_started', payload: { index: 0 }, ts: 2000 })
 
     const reader = res.body!.getReader()
     const decoder = new TextDecoder()
@@ -2095,6 +2175,7 @@ import { Hono } from 'hono'
 import { streamSSE } from 'hono/streaming'
 import type { Queries } from '../../db/queries.js'
 import type { Bus } from '../../events/bus.js'
+import type { BusEvent } from '../../types.js'
 
 // Canonical SSE wire shape for both replay and live: { id, payload, ts, replayed }
 // `id` is the DB autoincrement event id, monotonically increasing. The client uses
@@ -2115,42 +2196,53 @@ export function eventsRoutes(deps: { queries: Queries; bus: Bus }) {
     if (!task) return c.json({ error: 'not found' }, 404)
 
     return streamSSE(c, async (stream) => {
-      // Subscribe FIRST, then drain history. This eliminates the race where an event
-      // published between `listEvents()` and `subscribe()` would be dropped.
-      // Live events that arrive during replay are buffered, then flushed in order.
-      // Server-side dedup by event ts: any buffered live event with ts <= maxReplayedTs
-      // is dropped (it would have been included in the replay).
+      // Subscribe FIRST, then drain history. Without this, events published between
+      // `listEvents()` and `subscribe()` would be dropped.
+      //
+      // Dedup uses the monotonic DB autoincrement id (NOT timestamp — same-ms events
+      // are common during a chunk burst). Any live event whose id <= maxReplayedId
+      // was already covered by the history drain.
+      //
+      // The buffered queue is drained AFTER inReplay flips to false, with a single
+      // additional sweep, to close the gap between "history drain finished" and
+      // "live writes start". Subsequent live events go straight to the wire.
+      let maxReplayedId = 0
       let inReplay = true
-      const buffered: { kind: string; data: string }[] = []
-      let maxReplayedTs = 0
+      const buffered: BusEvent[] = []
 
       const unsub = deps.bus.subscribe(id, (e) => {
-        // Live events have no DB id; we synthesize ordering from ts.
-        const data = JSON.stringify({ payload: e.payload, ts: e.ts, replayed: false })
         if (inReplay) {
-          buffered.push({ kind: e.kind, data })
-        } else {
-          stream.writeSSE({ event: e.kind, data }).catch(() => {})
+          buffered.push(e)
+        } else if (e.id > maxReplayedId) {
+          stream.writeSSE({
+            event: e.kind,
+            data: JSON.stringify({ id: e.id, payload: e.payload, ts: e.ts, replayed: false }),
+          }).catch(() => {})
         }
       })
 
       const past = deps.queries.listEvents(id)
       for (const e of past) {
-        maxReplayedTs = Math.max(maxReplayedTs, e.ts)
+        maxReplayedId = Math.max(maxReplayedId, e.id)
         await stream.writeSSE({
           event: e.kind,
           data: JSON.stringify({ id: e.id, payload: parsePayload(e.payload), ts: e.ts, replayed: true }),
         })
       }
 
-      // Flush buffered live events that aren't already covered by replay.
-      for (const buf of buffered) {
-        const parsed = JSON.parse(buf.data) as { ts: number }
-        if (parsed.ts > maxReplayedTs) {
-          await stream.writeSSE({ event: buf.kind, data: buf.data })
+      // Single atomic switch: drain the buffer (skipping any id <= maxReplayedId)
+      // and disable buffering. Anything published after this point goes straight to
+      // the wire via the subscriber lambda above. The bus subscribe is single-threaded
+      // (Node EventEmitter), so this race window is closed by Node's event loop.
+      inReplay = false
+      for (const e of buffered) {
+        if (e.id > maxReplayedId) {
+          await stream.writeSSE({
+            event: e.kind,
+            data: JSON.stringify({ id: e.id, payload: e.payload, ts: e.ts, replayed: false }),
+          })
         }
       }
-      inReplay = false
 
       // Hold stream open until client disconnects.
       await new Promise<void>((resolve) => {
@@ -2179,7 +2271,7 @@ app.route('/api/tasks', eventsRoutes({ queries: deps.queries, bus: deps.bus }))
 pnpm test tests/server/routes.test.ts
 ```
 
-Expected: PASS (12 tests — 9 from Task 4.1 + 3 SSE: 404, content-type, replay-then-live).
+Expected: PASS (14 tests — 10 from Task 4.1 + 4 SSE: 404, content-type, replay-then-live, race-window).
 
 - [ ] **Step 5: Commit**
 
@@ -2394,15 +2486,18 @@ export function taskDetailPartial(task: Task, iterations: Iteration[]): string {
       <pre class="bg-zinc-900 p-2 rounded text-xs whitespace-pre-wrap mt-2">${escapeHtml(task.prompt)}</pre>
     </details>
     <!--
-      Iterations list refreshes on:
-      - Lifecycle events (immediate)
-      - claude_chunk / codex_chunk (throttled to 500ms so a fast-streaming CLI doesn't
-        cause a refresh storm; the iteration's persisted output keeps growing in DB).
-      Live-only via the data-replayed JS check below — replayed events should not retrigger.
+      Iterations list refreshes on lifecycle events only (per-phase, not per-chunk).
+      We deliberately do NOT subscribe to claude_chunk/codex_chunk here even though they
+      stream — the iteration's persisted output text is only updated AFTER each subprocess
+      completes, so refreshing on chunks just refetches the same stale row repeatedly.
+      True per-token streaming would require parsing claude --print --output-format=stream-json
+      and persisting incrementally — a v2 feature, see Self-Review > Known Limitations.
+      Replayed events are filtered out client-side so reconnecting clients don't re-trigger
+      a refresh for every historical event (which would create a refresh loop).
     -->
     <div id="iterations-${task.id}"
          hx-get="/tasks/${task.id}/iterations"
-         hx-trigger="sse:iteration_started, sse:iteration_finished, sse:claude_chunk throttle:500ms, sse:codex_chunk throttle:500ms"
+         hx-trigger="sse:iteration_started, sse:iteration_finished"
          hx-swap="innerHTML">
       ${iterations.map(iterationPartial).join('')}
     </div>
@@ -2411,7 +2506,7 @@ export function taskDetailPartial(task: Task, iterations: Iteration[]): string {
       // CustomEvents on the element; we intercept and stop propagation if data.replayed === true.
       (function() {
         const root = document.currentScript.parentElement;
-        ['sse:claude_chunk','sse:codex_chunk','sse:iteration_started','sse:iteration_finished','sse:task_finished'].forEach(evtName => {
+        ['sse:iteration_started','sse:iteration_finished','sse:task_finished'].forEach(evtName => {
           root.addEventListener(evtName, (e) => {
             try {
               const data = JSON.parse(e.detail.data || '{}');
@@ -2517,7 +2612,10 @@ for (const id of queries.listPendingTaskIds()) {
   submitTask(id).catch((e) => console.error(`Failed to recover task ${id}:`, e))
 }
 
-const app = createApp({ queries, bus, loopsDir: config.loopsDir, submitTask })
+const app = createApp({
+  queries, bus, loopsDir: config.loopsDir, submitTask,
+  pendingDepth: () => queue.size(),
+})
 
 // Bind to 127.0.0.1 explicitly. Default 0.0.0.0 would expose this unauthenticated
 // service on the LAN, which is unsafe given it can spawn arbitrary subprocesses.
@@ -2576,7 +2674,11 @@ import { runLoop } from '../../src/orchestrator/loop.js'
 // subscription auth. It will fail if the user is not logged in or if their
 // subscription is rate-limited. A failure here is a real signal (something in
 // the wiring is broken OR provider state is degraded), not a flaky test to ignore.
-describe('e2e smoke (real claude + codex)', () => {
+//
+// Gated by RUN_REAL_CLI_E2E=1 so unattended `pnpm test` doesn't burn subscription tokens.
+// Run explicitly via `pnpm test:e2e`.
+const skip = process.env.RUN_REAL_CLI_E2E !== '1'
+describe.skipIf(skip)('e2e smoke (real claude + codex)', () => {
   it('runs a trivial task to convergence with status "done"', async () => {
     const sqlite = new Database(':memory:')
     sqlite.pragma('foreign_keys = ON')
@@ -2687,6 +2789,7 @@ Environment variables (all optional):
 | `LOOP_CODEX_BIN` | `codex` | Path or name of Codex CLI |
 | `LOOP_MAX_ITERATIONS` | `10` | Default iteration cap (per task) |
 | `LOOP_ITERATION_TIMEOUT_MS` | `1800000` | Per-iteration timeout (30 min) |
+| `LOOP_MAX_QUEUE_DEPTH` | `5` | Max pending tasks; further submissions return 429 until the queue drains |
 
 ## How it works
 
@@ -2780,10 +2883,11 @@ After all phases complete, verify:
 **4. Build dependency order:** Phase 0 → 1 (schema before client) → 2 (CLI runners standalone) → 3 (events/publish/loop depend on 1+2) → 4 (server depends on 1+3) → 5 (UI depends on 4) → 6 (entry depends on all) → 7 (docs).
 
 **5. Known limitations (documented, not bugs):**
-- One loop runs at a time. Concurrent submissions queue serially. Provider rate limits would compound otherwise.
-- No mid-loop cancellation in v1. To stop a runaway loop: `Ctrl-C` the daemon. Stuck-running tasks recover on next start. (See Phase 7.2 deferred.)
-- Per-token budget caps are not enforced — subscription rate caps are the only backstop. Document this in README.
-- Chunk events fire after each subprocess completes (not character-by-character within a CLI run) — this is by design since both `claude --print` and `codex exec` buffer their output. `onChunk` is wired so future stream-json output formats slot in.
+- **Serial execution.** One loop runs at a time. Subsequent submissions queue.
+- **Queue cap.** `LOOP_MAX_QUEUE_DEPTH` (default 5) refuses new tasks when the pending queue is full. Returns `429 queue_full`. This is the operational backstop against unbounded subscription burn.
+- **No mid-loop cancellation in v1.** To stop a runaway loop: `Ctrl-C` the daemon. Stuck-running tasks recover to `failed` on next start.
+- **Per-iteration progress, not per-token.** The UI refreshes on iteration_started / iteration_finished. Within a single CLI run, we do NOT show streaming output — the iteration partial reads from DB which only gets the full output after each subprocess completes. True per-token streaming requires parsing `claude --print --output-format=stream-json` and persisting incrementally; deferred to v2. Chunk events ARE published and persisted (so the wiring is in place), but the UI deliberately does not subscribe to them since refreshing on each chunk would refetch identical data.
+- **No global iteration budget.** `maxIterations` caps a single task; there's no per-day/per-session aggregate. Add explicitly if you find yourself queuing repeatedly.
 
 ---
 
