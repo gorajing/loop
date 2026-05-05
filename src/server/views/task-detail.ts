@@ -11,13 +11,19 @@ export function taskDetailPartial(task: Task, iterations: Iteration[], snapshotE
   return `<div hx-ext="sse" sse-connect="/api/tasks/${task.id}/events"
               data-task-id="${task.id}" data-snapshot-event-id="${snapshotEventId}">
     <h3 class="text-xl mb-1">${escapeHtml(task.title)}</h3>
+    <!--
+      The error block is included INSIDE the meta partial (not as a sibling) so it
+      appears immediately when a running task transitions to failed via an SSE event.
+      A previous version rendered errorMessage as a static sibling and the user only
+      saw the failure reason after a manual reload — meta refreshed status to 'failed'
+      but the error text stayed blank. Now the meta partial owns both.
+    -->
     <div id="task-meta-${task.id}"
          hx-get="/tasks/${task.id}/meta"
-         hx-trigger="sse:task_finished, sse:iteration_finished"
+         hx-trigger="sse:task_finished, sse:iteration_finished, sse:error"
          hx-swap="innerHTML">
       ${taskMetaPartial(task, iterations)}
     </div>
-    ${task.errorMessage ? `<div class="bg-red-900/40 border border-red-800 rounded p-2 text-sm mb-3" id="task-error-${task.id}">${escapeHtml(task.errorMessage)}</div>` : ''}
     <details class="mb-3" open>
       <summary class="cursor-pointer text-sm text-zinc-400">Original prompt</summary>
       <pre class="bg-zinc-900 p-2 rounded text-xs whitespace-pre-wrap mt-2">${escapeHtml(task.prompt)}</pre>
@@ -49,17 +55,37 @@ export function taskDetailPartial(task: Task, iterations: Iteration[], snapshotE
       (function() {
         const root = document.currentScript.parentElement;
         let lastSeenId = Number(root.dataset.snapshotEventId || 0);
-        ['sse:iteration_started','sse:iteration_finished','sse:task_finished'].forEach(evtName => {
+        // Include every event kind we drive HTMX refreshes from. Missing one means
+        // a replayed copy of that event re-fires a redundant /tasks/:id/* refetch
+        // every time the stream reconnects.
+        //
+        // 'sse:error' is doubly tricky: the htmx-ext-sse extension also dispatches
+        // an 'error' event for EventSource connection-level errors (disconnect /
+        // reconnect / network blip). Those events have NO JSON payload, so
+        // data.id is undefined. We MUST NOT advance lastSeenId based on that —
+        // a previous version fell back to MAX_SAFE_INTEGER and poisoned the
+        // dedup so every subsequent replay was incorrectly suppressed.
+        ['sse:iteration_started','sse:iteration_finished','sse:task_finished','sse:error'].forEach(evtName => {
           root.addEventListener(evtName, (e) => {
             try {
-              const data = JSON.parse(e.detail.data || '{}');
-              const id = typeof data.id === 'number' ? data.id : Number.MAX_SAFE_INTEGER;
+              const data = JSON.parse(e.detail && e.detail.data ? e.detail.data : '{}');
+              const id = typeof data.id === 'number' && Number.isFinite(data.id) ? data.id : null;
+              if (id === null) {
+                // EventSource connection error (no SSE wire-shape payload). Don't
+                // trigger an HTMX refresh and don't touch lastSeenId.
+                e.stopImmediatePropagation();
+                return;
+              }
               if (data.replayed === true && id <= lastSeenId) {
                 e.stopImmediatePropagation();
                 return;
               }
               if (id > lastSeenId) lastSeenId = id;
-            } catch {}
+            } catch {
+              // Defensive: any parse failure → suppress to avoid driving HTMX
+              // off bogus state.
+              e.stopImmediatePropagation();
+            }
           }, true);
         });
       })();
@@ -68,5 +94,12 @@ export function taskDetailPartial(task: Task, iterations: Iteration[], snapshotE
 }
 
 export function taskMetaPartial(task: Task, iterations: Iteration[]): string {
-  return `<div class="text-xs text-zinc-500 mb-1">Status: <span class="font-bold">${task.status}</span> · ${iterations.length}/${task.maxIterations} iterations · cwd: ${escapeHtml(task.workingDir)}</div>`
+  // errorMessage is rendered inside this partial so it surfaces live the moment a task
+  // transitions to failed via SSE. The detail view's hx-trigger refreshes this fragment
+  // on iteration_finished / task_finished / error, so any of those will paint the error
+  // immediately without requiring the user to re-select the task.
+  const errorBlock = task.errorMessage
+    ? `<div class="bg-red-900/40 border border-red-800 rounded p-2 text-sm mb-2 mt-1" id="task-error-${task.id}">${escapeHtml(task.errorMessage)}</div>`
+    : ''
+  return `<div class="text-xs text-zinc-500 mb-1">Status: <span class="font-bold">${task.status}</span> · ${iterations.length}/${task.maxIterations} iterations · cwd: ${escapeHtml(task.workingDir)}</div>${errorBlock}`
 }

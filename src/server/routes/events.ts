@@ -52,9 +52,24 @@ export function eventsRoutes(deps: { queries: Queries; bus: Bus }) {
         }
       })
 
+      // Abort handling for the entire SSE lifetime: register a synchronous resolve
+      // promise BEFORE replay starts. If the client disconnects during replay, the
+      // signal fires and the promise resolves, which we race against the replay/hold.
+      // Without this, the previous code only added the abort listener AFTER replay,
+      // so a disconnect mid-replay (large history) would attach addEventListener
+      // *after* the abort already fired — listener never runs → promise hangs forever
+      // → finally never runs → bus subscriber leaks and writes future events into a
+      // dead stream.
+      const signal = c.req.raw.signal
+      const aborted = new Promise<void>((resolve) => {
+        if (signal.aborted) return resolve()
+        signal.addEventListener('abort', () => resolve(), { once: true })
+      })
+
       try {
         const past = deps.queries.listEvents(id)
         for (const e of past) {
+          if (signal.aborted) break // skip remaining writes if client gave up
           maxReplayedId = Math.max(maxReplayedId, e.id)
           await stream.writeSSE({
             event: e.kind,
@@ -64,6 +79,7 @@ export function eventsRoutes(deps: { queries: Queries; bus: Bus }) {
 
         inReplay = false
         for (const e of buffered) {
+          if (signal.aborted) break
           if (e.id > maxReplayedId) {
             await stream.writeSSE({
               event: e.kind,
@@ -72,10 +88,9 @@ export function eventsRoutes(deps: { queries: Queries; bus: Bus }) {
           }
         }
 
-        // Hold stream open until client disconnects.
-        await new Promise<void>((resolve) => {
-          c.req.raw.signal.addEventListener('abort', () => resolve())
-        })
+        // Hold the stream open until the client disconnects. The promise was created
+        // BEFORE replay so a mid-replay abort still resolves it.
+        await aborted
       } finally {
         unsub()
       }

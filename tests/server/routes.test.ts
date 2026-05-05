@@ -315,6 +315,52 @@ describe('GET /api/tasks/:id/events (SSE)', () => {
     expect(events.map(e => e.event)).toEqual(['task_started', 'iteration_started'])
     await reader.cancel()
   }, 5000)
+
+  it('unsubscribes from the bus when the client disconnects DURING replay', async () => {
+    // Regression: the previous abort listener was registered AFTER the replay loop,
+    // so a disconnect mid-replay (large history) would attach addEventListener after
+    // the abort already fired. The listener never ran, the resolve promise hung
+    // forever, finally{unsub()} never executed, and the bus subscriber leaked —
+    // future events for this taskId would still invoke a write on the dead stream.
+    //
+    // To simulate "client disconnect during replay", we pass an AbortController's
+    // signal in the Request and call ac.abort() while the route is still running.
+    // (Calling res.body.cancel() does NOT propagate to c.req.raw.signal in Hono's
+    // current streamSSE wiring — only an abort on the request-side signal does.)
+    //
+    // Direct assertion: bus.listenerCount(taskId) returns to its pre-stream value
+    // after we abort. The pre-fix events.ts would leave the count incremented
+    // because the abort listener was registered after the await replay loop and
+    // wouldn't catch an abort that already fired.
+    const { app, queries, bus } = setup()
+    const task = queries.createTask({ title: 'a', prompt: 'p', workingDir: '/tmp' })
+    // Seed a chunk of events so replay has work to do — bigger replay window
+    // increases the chance the abort fires during replay rather than after.
+    for (let i = 0; i < 50; i++) {
+      queries.appendEvent({ taskId: task.id, kind: 'claude_chunk', payload: JSON.stringify({ text: `c${i}` }), ts: 1000 + i })
+    }
+    const before = bus.listenerCount(task.id)
+
+    const ac = new AbortController()
+    const req = new Request(`http://127.0.0.1:4170/api/tasks/${task.id}/events`, {
+      headers: { 'host': '127.0.0.1:4170' },
+      signal: ac.signal,
+    })
+    // Don't await app.fetch — the SSE handler keeps running. Trigger abort
+    // immediately so the disconnect happens during/right after replay.
+    const fetchPromise = app.fetch(req)
+    ac.abort()
+    // Drain the response (if it resolved) so any pending body promise settles.
+    fetchPromise.catch(() => undefined).then((res) => res?.body?.cancel().catch(() => undefined))
+
+    // Poll briefly: the route's finally{unsub()} runs after the abort signal fires,
+    // which is asynchronous to the abort call. Wait up to 1s for the count to drop.
+    const start = Date.now()
+    while (Date.now() - start < 1000 && bus.listenerCount(task.id) !== before) {
+      await new Promise(r => setTimeout(r, 25))
+    }
+    expect(bus.listenerCount(task.id)).toBe(before)
+  }, 5000)
 })
 
 describe('UI routes — DNS rebinding defense', () => {

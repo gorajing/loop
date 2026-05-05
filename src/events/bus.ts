@@ -4,6 +4,10 @@ import type { BusEvent } from '../types.js'
 export interface Bus {
   publish(event: BusEvent): void
   subscribe(taskId: string, handler: (e: BusEvent) => void): () => void
+  // Number of registered subscribers for a taskId. Intended for tests asserting
+  // SSE handlers unsubscribe correctly on client disconnect; production code
+  // should not need this.
+  listenerCount(taskId: string): number
 }
 
 export function createBus(): Bus {
@@ -28,5 +32,6 @@ export function createBus(): Bus {
       emitter.on(taskId, wrapped)
       return () => emitter.off(taskId, wrapped)
     },
+    listenerCount(taskId) { return emitter.listenerCount(taskId) },
   }
 }
