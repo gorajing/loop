@@ -204,3 +204,115 @@ describe('GET /api/tasks/:id', () => {
     expect(res.status).toBe(404)
   })
 })
+
+describe('GET /api/tasks/:id/events (SSE)', () => {
+  it('returns 404 for unknown task', async () => {
+    const { app } = setup()
+    const res = await app.fetch(sameOriginGet('/api/tasks/missing/events'))
+    expect(res.status).toBe(404)
+  })
+
+  it('returns text/event-stream content-type', async () => {
+    const { app, queries } = setup()
+    const task = queries.createTask({ title: 'a', prompt: 'p', workingDir: '/tmp' })
+    const res = await app.fetch(sameOriginGet(`/api/tasks/${task.id}/events`))
+    expect(res.status).toBe(200)
+    expect(res.headers.get('content-type')).toContain('text/event-stream')
+    // Cancel the stream so the request handler exits.
+    res.body?.cancel()
+  })
+
+  it('replays persisted events first, then delivers live events', async () => {
+    // Regression: prior version only checked headers. Real bugs (replay payload
+    // shape mismatch, no live delivery) would have passed.
+    const { app, queries, bus } = setup()
+    const task = queries.createTask({ title: 'a', prompt: 'p', workingDir: '/tmp' })
+
+    // Seed two persisted events BEFORE opening the stream.
+    queries.appendEvent({ taskId: task.id, kind: 'task_started', payload: undefined, ts: 1000 })
+    queries.appendEvent({ taskId: task.id, kind: 'iteration_started', payload: JSON.stringify({ index: 0 }), ts: 1001 })
+
+    const res = await app.fetch(sameOriginGet(`/api/tasks/${task.id}/events`))
+    expect(res.status).toBe(200)
+    const reader = res.body!.getReader()
+    const decoder = new TextDecoder()
+    let buffer = ''
+
+    async function readUntilEvents(targetCount: number): Promise<Array<{ event: string; data: any }>> {
+      const events: Array<{ event: string; data: any }> = []
+      while (events.length < targetCount) {
+        const { value, done } = await reader.read()
+        if (done) break
+        buffer += decoder.decode(value, { stream: true })
+        // SSE messages are separated by blank lines.
+        const blocks = buffer.split('\n\n')
+        buffer = blocks.pop() ?? ''
+        for (const block of blocks) {
+          const eventLine = block.split('\n').find(l => l.startsWith('event: '))
+          const dataLine = block.split('\n').find(l => l.startsWith('data: '))
+          if (eventLine && dataLine) {
+            events.push({
+              event: eventLine.slice('event: '.length),
+              data: JSON.parse(dataLine.slice('data: '.length)),
+            })
+          }
+        }
+      }
+      return events
+    }
+
+    // Should see the two replayed events first, with replayed: true.
+    const replayed = await readUntilEvents(2)
+    expect(replayed[0]?.event).toBe('task_started')
+    expect(replayed[0]?.data.replayed).toBe(true)
+    expect(replayed[1]?.event).toBe('iteration_started')
+    expect(replayed[1]?.data.payload).toEqual({ index: 0 }) // parsed object, NOT string
+    expect(replayed[1]?.data.ts).toBe(1001)
+
+    // Now publish a live event with an id higher than anything replayed and assert it arrives.
+    bus.publish({ id: 999, taskId: task.id, kind: 'iteration_finished', payload: { status: 'done' }, ts: 9999 })
+    const live = await readUntilEvents(1)
+    expect(live[0]?.event).toBe('iteration_finished')
+    expect(live[0]?.data.payload).toEqual({ status: 'done' })
+    expect(live[0]?.data.ts).toBe(9999)
+    expect(live[0]?.data.replayed).toBe(false)
+
+    // Tidy up.
+    await reader.cancel()
+  }, 5000)
+
+  it('does NOT drop events published between subscribe and history-drain (race window)', async () => {
+    // Regression: previous version subscribed AFTER replay, so any event published
+    // in that window was lost. Now subscribe-first + buffer + flush.
+    const { app, queries, bus } = setup()
+    const task = queries.createTask({ title: 'a', prompt: 'p', workingDir: '/tmp' })
+    queries.appendEvent({ taskId: task.id, kind: 'task_started', payload: undefined, ts: 1000 })
+
+    // Open SSE; immediately publish a live event before reading anything.
+    const res = await app.fetch(sameOriginGet(`/api/tasks/${task.id}/events`))
+    bus.publish({ id: 9000, taskId: task.id, kind: 'iteration_started', payload: { index: 0 }, ts: 2000 })
+
+    const reader = res.body!.getReader()
+    const decoder = new TextDecoder()
+    let buffer = ''
+    const events: Array<{ event: string; data: any }> = []
+    const start = Date.now()
+    while (events.length < 2 && Date.now() - start < 3000) {
+      const { value, done } = await reader.read()
+      if (done) break
+      buffer += decoder.decode(value, { stream: true })
+      const blocks = buffer.split('\n\n')
+      buffer = blocks.pop() ?? ''
+      for (const block of blocks) {
+        const eventLine = block.split('\n').find(l => l.startsWith('event: '))
+        const dataLine = block.split('\n').find(l => l.startsWith('data: '))
+        if (eventLine && dataLine) {
+          events.push({ event: eventLine.slice(7), data: JSON.parse(dataLine.slice(6)) })
+        }
+      }
+    }
+    // Both the persisted task_started AND the live iteration_started should arrive.
+    expect(events.map(e => e.event)).toEqual(['task_started', 'iteration_started'])
+    await reader.cancel()
+  }, 5000)
+})

@@ -2,6 +2,7 @@ import { Hono } from 'hono'
 import type { Queries } from '../db/queries.js'
 import type { Bus } from '../events/bus.js'
 import { tasksRoutes } from './routes/tasks.js'
+import { eventsRoutes } from './routes/events.js'
 import { config } from '../config.js'
 
 export interface AppDeps {
@@ -57,6 +58,7 @@ export function createApp(deps: AppDeps): Hono {
     queries: deps.queries,
     submitTask: deps.submitTask,
   }))
+  app.route('/api/tasks', eventsRoutes({ queries: deps.queries, bus: deps.bus }))
   app.get('/api/health', (c) => c.json({ ok: true }))
   return app
 }
