@@ -12,8 +12,21 @@ export function createBus(): Bus {
   return {
     publish(event) { emitter.emit(event.taskId, event) },
     subscribe(taskId, handler) {
-      emitter.on(taskId, handler)
-      return () => emitter.off(taskId, handler)
+      // Wrap each subscriber so a throw doesn't leak to EventEmitter.emit. Without
+      // this, the very first subscriber that throws aborts emission to every
+      // subsequent subscriber for the same event — in a multi-client SSE session,
+      // one broken/disconnected client would starve healthy ones until it
+      // reconnected. The publish layer (publish.ts) ALSO swallows emit-time
+      // errors as a second line of defense, but isolation belongs here so that
+      // healthy subscribers are guaranteed to receive each event regardless of
+      // peers' behavior.
+      const wrapped = (e: BusEvent) => {
+        try { handler(e) } catch (err) {
+          console.error('bus subscriber threw (isolated; siblings unaffected):', err)
+        }
+      }
+      emitter.on(taskId, wrapped)
+      return () => emitter.off(taskId, wrapped)
     },
   }
 }

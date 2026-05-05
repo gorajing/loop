@@ -34,4 +34,24 @@ describe('bus', () => {
     bus.publish({ id: 1, taskId: 't', kind: 'task_started', ts: 1 })
     expect(a).toHaveLength(1); expect(b).toHaveLength(1)
   })
+
+  it('isolates throwing subscribers — a broken handler does NOT starve healthy ones', () => {
+    // Regression: EventEmitter.emit aborts the listener chain at the first throw,
+    // so the second subscriber would never see the event in a multi-client SSE
+    // session. The bus must wrap each handler so siblings receive every event.
+    const bus = createBus()
+    const healthy: any[] = []
+    bus.subscribe('t', () => { throw new Error('first listener boom') })
+    bus.subscribe('t', (e) => healthy.push(e))
+    bus.publish({ id: 1, taskId: 't', kind: 'task_started', ts: 1 })
+    expect(healthy).toHaveLength(1)
+    expect(healthy[0].id).toBe(1)
+  })
+
+  it('publish does not throw even when every subscriber throws', () => {
+    const bus = createBus()
+    bus.subscribe('t', () => { throw new Error('a') })
+    bus.subscribe('t', () => { throw new Error('b') })
+    expect(() => bus.publish({ id: 1, taskId: 't', kind: 'task_started', ts: 1 })).not.toThrow()
+  })
 })
