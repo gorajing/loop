@@ -9,3 +9,5 @@ loop.db-*
 .env.local
 .DS_Store
 coverage/
+# Local Claude Code session state (sessionId, pid, procStart, etc.) — machine-specific.
+.claude/
