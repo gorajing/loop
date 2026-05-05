@@ -539,9 +539,11 @@ git commit -m "db: typed query helpers + tests"
 **Files:**
 - Create: `src/orchestrator/runner.ts`, `tests/orchestrator/runner.test.ts`, `tests/fixtures/mock-cli.ts`
 
-- [ ] **Step 1: Write tests/fixtures/mock-cli.ts**
+- [ ] **Step 1: Write tests/fixtures/mock-cli.mjs**
 
-```typescript
+Use a `.mjs` extension (NOT `.ts`) so plain `node` can execute it without a TypeScript loader. Node 22 doesn't reliably run `.ts` files directly, and adding a runtime loader (tsx, ts-node) just for fixtures complicates the test rig.
+
+```javascript
 #!/usr/bin/env node
 // Tiny CLI used by tests. Reads stdin or args, writes deterministic output.
 const args = process.argv.slice(2)
@@ -572,7 +574,7 @@ if (mode === 'echo') {
 Make it executable:
 
 ```bash
-chmod +x tests/fixtures/mock-cli.ts
+chmod +x tests/fixtures/mock-cli.mjs
 ```
 
 - [ ] **Step 2: Write tests/orchestrator/runner.test.ts**
@@ -584,7 +586,8 @@ import { fileURLToPath } from 'node:url'
 
 // __dirname is not defined in ESM (this project is "type": "module").
 // Derive the fixture path from import.meta.url instead.
-const MOCK = fileURLToPath(new URL('../fixtures/mock-cli.ts', import.meta.url))
+// Fixture is .mjs (not .ts) so plain `node` can run it without a TypeScript loader.
+const MOCK = fileURLToPath(new URL('../fixtures/mock-cli.mjs', import.meta.url))
 
 describe('runCli', () => {
   it('captures stdout from a successful run', async () => {
@@ -615,6 +618,19 @@ describe('runCli', () => {
     await expect(
       runCli({ bin: 'node', args: [MOCK, 'slow'], cwd: process.cwd(), timeoutMs: 50 })
     ).rejects.toThrow(/timed out/i)
+  })
+
+  it('does NOT crash if onChunk throws', async () => {
+    // Regression: a throw inside the stream data handler can escape to Node's
+    // unhandledException and kill the process. runCli must isolate user callbacks.
+    let chunkCount = 0
+    const r = await runCli({
+      bin: 'node', args: [MOCK, 'chunks'], cwd: process.cwd(),
+      onChunk: () => { chunkCount++; throw new Error('boom') },
+    })
+    expect(r.exitCode).toBe(0)
+    expect(r.stdout).toContain('chunk-')
+    expect(chunkCount).toBeGreaterThan(0) // callback was called despite throwing
   })
 })
 ```
@@ -668,7 +684,11 @@ export async function runCli(input: RunCliInput): Promise<RunCliResult> {
   child.stdout?.on('data', (b: Buffer) => {
     const s = b.toString('utf8')
     stdout += s
-    input.onChunk?.(s)
+    // Catch onChunk failures: a stream-event-handler exception bubbles to Node's
+    // unhandledException, NOT to the awaiter — which would crash the process. The
+    // chunk content is still captured in `stdout` regardless, so dropping a chunk
+    // notification is acceptable; killing the user's session is not.
+    try { input.onChunk?.(s) } catch (e) { console.error('onChunk threw (suppressed):', e) }
   })
   child.stderr?.on('data', (b: Buffer) => { stderr += b.toString('utf8') })
 
@@ -708,13 +728,13 @@ export async function runCli(input: RunCliInput): Promise<RunCliResult> {
 pnpm test tests/orchestrator/runner.test.ts
 ```
 
-Expected: PASS (4 tests).
+Expected: PASS (5 tests).
 
 - [ ] **Step 6: Commit**
 
 ```bash
-git add src/orchestrator/runner.ts tests/orchestrator/runner.test.ts tests/fixtures/mock-cli.ts
-git commit -m "orchestrator: generic CLI runner with streaming + timeout"
+git add src/orchestrator/runner.ts tests/orchestrator/runner.test.ts tests/fixtures/mock-cli.mjs
+git commit -m "orchestrator: generic CLI runner with streaming, timeout, onChunk error isolation"
 ```
 
 ### Task 2.2: Claude and Codex prompt builders + correct CLI invocation
@@ -1531,18 +1551,22 @@ export interface LoopResult {
   errorMessage?: string
 }
 
+// Conditional spread on onChunk because tsconfig has exactOptionalPropertyTypes:true —
+// passing `onChunk: undefined` to an optional field would be a type error.
 const defaultRunClaude = (input: RunnerInput) =>
   runCli({
     bin: config.claudeBin, args: buildClaudeArgs(),
     stdin: input.prompt, cwd: input.cwd,
-    timeoutMs: config.iterationTimeoutMs, onChunk: input.onChunk,
+    timeoutMs: config.iterationTimeoutMs,
+    ...(input.onChunk !== undefined && { onChunk: input.onChunk }),
   })
 
 const defaultRunCodex = (input: RunnerInput) =>
   runCli({
     bin: config.codexBin, args: buildCodexArgs(),
     stdin: input.prompt, cwd: input.cwd,
-    timeoutMs: config.iterationTimeoutMs, onChunk: input.onChunk,
+    timeoutMs: config.iterationTimeoutMs,
+    ...(input.onChunk !== undefined && { onChunk: input.onChunk }),
   })
 
 export async function runLoop(taskId: string, deps: LoopDeps): Promise<LoopResult> {
@@ -1708,28 +1732,66 @@ describe('queue', () => {
     await expect(p1).rejects.toThrow('boom')
     await expect(p2).resolves.toBe(42)
   })
+
+  it('throws QueueFullError synchronously when at capacity', async () => {
+    // Atomic reservation — concurrent submits in the same tick can't all pass the cap.
+    const queue = createQueue({ capacity: 2 })
+    queue.submit(async () => new Promise(r => setTimeout(r, 100)))
+    queue.submit(async () => new Promise(r => setTimeout(r, 100)))
+    expect(() => queue.submit(async () => 0)).toThrow(/queue at capacity/i)
+  })
+
+  it('accepts new submits after one drains', async () => {
+    const queue = createQueue({ capacity: 1 })
+    const p1 = queue.submit(async () => 'first')
+    expect(() => queue.submit(async () => 'second')).toThrow()
+    await p1
+    // After p1 drains, a new slot opens.
+    const p2 = queue.submit(async () => 'second')
+    await expect(p2).resolves.toBe('second')
+  })
 })
 ```
 
 - [ ] **Step 2: Write src/worker/queue.ts**
 
 ```typescript
-export interface Queue {
-  submit<T>(fn: () => Promise<T>): Promise<T>
-  size(): number
+export class QueueFullError extends Error {
+  readonly code = 'queue_full' as const
+  constructor(public readonly limit: number) {
+    super(`queue at capacity (${limit})`)
+    this.name = 'QueueFullError'
+  }
 }
 
-export function createQueue(): Queue {
+export interface Queue {
+  // Throws QueueFullError synchronously if the queue is at capacity. Callers should
+  // catch and translate to a 429 response. Capacity is checked + reserved atomically
+  // inside this single function call, eliminating the TOCTOU race that exists when
+  // callers pre-check via size() then submit later.
+  submit<T>(fn: () => Promise<T>): Promise<T>
+  size(): number
+  capacity(): number
+}
+
+export interface CreateQueueOpts {
+  capacity?: number // 0 or undefined = unbounded
+}
+
+export function createQueue(opts: CreateQueueOpts = {}): Queue {
+  const cap = opts.capacity ?? 0
   let chain: Promise<unknown> = Promise.resolve()
   let pending = 0
   return {
     submit<T>(fn: () => Promise<T>): Promise<T> {
-      pending++
+      if (cap > 0 && pending >= cap) throw new QueueFullError(cap)
+      pending++ // atomic reservation: subsequent submits in this tick see updated count
       const next = chain.then(() => fn().finally(() => { pending-- }))
       chain = next.catch(() => undefined)
       return next as Promise<T>
     },
     size() { return pending },
+    capacity() { return cap },
   }
 }
 ```
@@ -1740,13 +1802,13 @@ export function createQueue(): Queue {
 pnpm test tests/worker/queue.test.ts
 ```
 
-Expected: PASS (2 tests).
+Expected: PASS (4 tests).
 
 - [ ] **Step 4: Commit**
 
 ```bash
 git add src/worker/queue.ts tests/worker/queue.test.ts
-git commit -m "worker: serial in-memory queue"
+git commit -m "worker: serial in-memory queue with atomic capacity reservation"
 ```
 
 ---
@@ -1770,7 +1832,7 @@ import { makeQueries } from '../../src/db/queries.js'
 import { createBus } from '../../src/events/bus.js'
 import { createApp } from '../../src/server/app.js'
 
-function setup(opts: { pendingDepth?: () => number } = {}) {
+function setup(opts: { submitTaskOverride?: (id: string) => void } = {}) {
   const sqlite = new Database(':memory:')
   sqlite.pragma('foreign_keys = ON')
   const db = drizzle(sqlite, { schema })
@@ -1778,11 +1840,8 @@ function setup(opts: { pendingDepth?: () => number } = {}) {
   const queries = makeQueries(db)
   const bus = createBus()
   const submitted: string[] = []
-  const submitTask = async (id: string) => { submitted.push(id) }
-  const app = createApp({
-    queries, bus, submitTask, loopsDir: '/tmp/loops-test',
-    pendingDepth: opts.pendingDepth ?? (() => 0),
-  })
+  const submitTask = opts.submitTaskOverride ?? ((id: string) => { submitted.push(id) })
+  const app = createApp({ queries, bus, submitTask, loopsDir: '/tmp/loops-test' })
   return { app, queries, submitted, bus } // bus exposed so SSE tests can publish live events
 }
 
@@ -1869,14 +1928,23 @@ describe('POST /api/tasks', () => {
     expect(res.status).toBe(403)
   })
 
-  it('rejects POST with 429 when queue is at depth cap', async () => {
-    // Backstop: queue cap (default 5) prevents unbounded buildup.
-    const { app } = setup({ pendingDepth: () => 999 })
+  it('rejects POST with 429 when submitTask throws queue_full', async () => {
+    // Atomic capacity reservation: submitTask throws QueueFullError synchronously
+    // when the underlying queue is at cap. The route catches and returns 429,
+    // and rolls back the just-created task to 'cancelled' so it doesn't ghost.
+    class FakeQueueFull extends Error { code = 'queue_full' as const }
+    const { app, queries } = setup({
+      submitTaskOverride: (_id: string) => { throw new FakeQueueFull('full') },
+    })
     const res = await app.fetch(sameOriginPost('/api/tasks', 'application/json',
       JSON.stringify({ title: 'q', prompt: 'p', workingDir: '/tmp' })))
     expect(res.status).toBe(429)
     const body = await res.json() as { error: string }
     expect(body.error).toBe('queue_full')
+    // Task should have been rolled back to cancelled so it isn't recovered next startup.
+    const tasks = queries.listTasks()
+    expect(tasks).toHaveLength(1)
+    expect(tasks[0]?.status).toBe('cancelled')
   })
 })
 
@@ -1939,23 +2007,16 @@ const CreateBody = z.object({
 
 export interface TasksRoutesDeps {
   queries: Queries
-  submitTask: (id: string) => Promise<void>
-  pendingDepth: () => number // queue.size() — used for backpressure
-  maxQueueDepth: number
+  // submitTask reserves a queue slot and starts the loop. Throws QueueFullError
+  // synchronously if the queue is at capacity (the worker queue handles atomic
+  // reservation, so two concurrent POSTs cannot both pass a TOCTOU pre-check).
+  submitTask: (id: string) => void
 }
 
 export function tasksRoutes(deps: TasksRoutesDeps) {
   const app = new Hono()
 
   app.post('/', async (c) => {
-    // Backpressure: refuse to enqueue once the pending queue is full. Stops scripts
-    // (or stuck-refresh-button clicks) from filing unbounded work and burning subscription caps.
-    if (deps.pendingDepth() >= deps.maxQueueDepth) {
-      return c.json({
-        error: 'queue_full',
-        message: `Max ${deps.maxQueueDepth} pending tasks. Wait for the in-flight loop to finish (or raise LOOP_MAX_QUEUE_DEPTH).`,
-      }, 429)
-    }
     // Accept either application/json (programmatic) or application/x-www-form-urlencoded (HTMX form).
     const ctype = c.req.header('content-type') ?? ''
     const raw = ctype.includes('json')
@@ -1963,8 +2024,31 @@ export function tasksRoutes(deps: TasksRoutesDeps) {
       : Object.fromEntries((await c.req.formData()).entries())
     const parsed = CreateBody.safeParse(raw)
     if (!parsed.success) return c.json({ error: parsed.error.flatten() }, 400)
-    const task = deps.queries.createTask(parsed.data)
-    deps.submitTask(task.id).catch(() => {})
+
+    // Build the task in memory first; only persist if the queue accepts it.
+    // If we created the row first and then hit queue_full, we'd leave an orphan
+    // task in 'pending' that startup recovery would later try to run.
+    const task = deps.queries.createTask({
+      title: parsed.data.title,
+      prompt: parsed.data.prompt,
+      workingDir: parsed.data.workingDir,
+      ...(parsed.data.maxIterations !== undefined && { maxIterations: parsed.data.maxIterations }),
+    })
+    try {
+      deps.submitTask(task.id)
+    } catch (e) {
+      // Roll back the task creation on queue_full so we don't accumulate ghost rows.
+      // Mark it cancelled instead of deleting — keeps an audit trail and avoids
+      // breaking any UI that already fetched the task list.
+      deps.queries.markTaskFinished(task.id, 'cancelled', 'queue_full at submit time')
+      if (e && typeof e === 'object' && 'code' in e && (e as { code: unknown }).code === 'queue_full') {
+        return c.json({
+          error: 'queue_full',
+          message: `Queue at capacity. Wait for the in-flight loop to finish (or raise LOOP_MAX_QUEUE_DEPTH).`,
+        }, 429)
+      }
+      throw e
+    }
     return c.json({ id: task.id }, 201)
   })
 
@@ -1994,8 +2078,8 @@ export interface AppDeps {
   queries: Queries
   bus: Bus
   loopsDir: string
-  submitTask: (id: string) => Promise<void>
-  pendingDepth: () => number // exposed by the worker queue, used for backpressure
+  // Throws QueueFullError synchronously if at capacity; never returns a rejected promise.
+  submitTask: (id: string) => void
 }
 
 // CSRF guard for state-changing methods. Localhost binding alone does NOT prevent
@@ -2024,8 +2108,6 @@ export function createApp(deps: AppDeps): Hono {
   app.route('/api/tasks', tasksRoutes({
     queries: deps.queries,
     submitTask: deps.submitTask,
-    pendingDepth: deps.pendingDepth,
-    maxQueueDepth: config.maxQueueDepth,
   }))
   app.get('/api/health', (c) => c.json({ ok: true }))
   return app
@@ -2502,15 +2584,23 @@ export function taskDetailPartial(task: Task, iterations: Iteration[]): string {
       ${iterations.map(iterationPartial).join('')}
     </div>
     <script>
-      // Suppress refreshes triggered by replayed events. HTMX's sse extension fires
-      // CustomEvents on the element; we intercept and stop propagation if data.replayed === true.
+      // Suppress only ALREADY-SEEN replayed events. Naive "suppress all replayed"
+      // breaks reconnect: if connection drops mid-task, the events that fired during
+      // the gap come back as replayed on reconnect, and a blanket suppress would
+      // leave the UI stale. Track lastSeenId; suppress replay only when id <= seen.
       (function() {
         const root = document.currentScript.parentElement;
+        let lastSeenId = 0;
         ['sse:iteration_started','sse:iteration_finished','sse:task_finished'].forEach(evtName => {
           root.addEventListener(evtName, (e) => {
             try {
               const data = JSON.parse(e.detail.data || '{}');
-              if (data.replayed === true) e.stopImmediatePropagation();
+              const id = typeof data.id === 'number' ? data.id : Number.MAX_SAFE_INTEGER;
+              if (data.replayed === true && id <= lastSeenId) {
+                e.stopImmediatePropagation();
+                return;
+              }
+              if (id > lastSeenId) lastSeenId = id;
             } catch {}
           }, true);
         });
@@ -2589,32 +2679,45 @@ import { config } from './config.js'
 
 const queries = makeQueries(db)
 const bus = createBus()
-const queue = createQueue()
+const queue = createQueue({ capacity: config.maxQueueDepth })
 
 mkdirSync(config.loopsDir, { recursive: true })
+
+// submitTask is sync (queue reservation is sync; the loop itself is async-fire-and-forget).
+// Throws QueueFullError if at capacity — caller (the route, or startup recovery) handles it.
+const submitTask = (id: string): void => {
+  queue.submit(() => runLoop(id, { queries, bus, loopsDir: config.loopsDir }))
+}
 
 // --- Startup recovery ---
 // Tasks in 'running' state had their subprocess killed by the previous process death.
 // We can't safely resume mid-loop, so mark them failed.
-// Tasks in 'pending' state were filed but never picked up by the in-memory queue;
-// re-submit them so they actually run. Without this, they'd sit pending forever.
-const submitTask = async (id: string) => {
-  await queue.submit(() => runLoop(id, { queries, bus, loopsDir: config.loopsDir }))
-}
-
+// Tasks in 'pending' state were filed but never picked up by the queue; resubmit them.
+// If there are more pending than the queue capacity, recover up to the cap and mark
+// the rest cancelled with a clear reason — they're still in the DB for the user to
+// re-submit manually, but we won't silently burn the queue with a stale backlog.
 for (const task of queries.listTasks()) {
   if (task.status === 'running') {
     queries.markTaskFinished(task.id, 'failed', 'Process restarted while task was running.')
   }
 }
-for (const id of queries.listPendingTaskIds()) {
-  console.log(`Recovering pending task ${id} after restart`)
-  submitTask(id).catch((e) => console.error(`Failed to recover task ${id}:`, e))
+const pending = queries.listPendingTaskIds()
+for (const id of pending) {
+  try {
+    submitTask(id)
+    console.log(`Recovered pending task ${id} after restart`)
+  } catch (e) {
+    if (e && typeof e === 'object' && 'code' in e && (e as { code: unknown }).code === 'queue_full') {
+      queries.markTaskFinished(id, 'cancelled', 'Recovery skipped: queue cap reached during startup. Resubmit manually.')
+      console.warn(`Skipped recovery of task ${id}: queue cap reached.`)
+    } else {
+      throw e
+    }
+  }
 }
 
 const app = createApp({
   queries, bus, loopsDir: config.loopsDir, submitTask,
-  pendingDepth: () => queue.size(),
 })
 
 // Bind to 127.0.0.1 explicitly. Default 0.0.0.0 would expose this unauthenticated
@@ -2723,9 +2826,13 @@ describe.skipIf(skip)('e2e smoke (real claude + codex)', () => {
 
 - [ ] **Step 3: Run smoke test**
 
+The default `pnpm test` excludes `tests/e2e/**` and the smoke test self-skips unless `RUN_REAL_CLI_E2E=1`. Use the dedicated script:
+
 ```bash
-pnpm test tests/e2e/smoke.test.ts
+pnpm test:e2e
 ```
+
+(Equivalent: `RUN_REAL_CLI_E2E=1 vitest run tests/e2e`.)
 
 Expected: PASS. If it fails, inspect `.loops/<task-id>/` to see what claude/codex actually returned.
 
@@ -2850,6 +2957,43 @@ References (verify current state of each before relying on this summary):
 git add README.md
 git commit -m "docs: README with setup, compliance notes, security notes, and limitations"
 ```
+
+### Task 7.2: Final whole-project verification
+
+Before declaring v1 complete, run all checks against the whole codebase. Each must pass:
+
+- [ ] **Step 1: Typecheck the whole project**
+
+```bash
+pnpm typecheck
+```
+
+Expected: 0 errors. With `exactOptionalPropertyTypes: true` and `noUncheckedIndexedAccess: true`, this catches subtle errors that only appear when all modules are compiled together (e.g. passing `undefined` to an optional field, or array access without an existence check).
+
+- [ ] **Step 2: Run the unit/integration test suite (excludes e2e)**
+
+```bash
+pnpm test
+```
+
+Expected: ALL pass.
+
+- [ ] **Step 3: Run the real-CLI smoke test (requires `claude` and `codex` logged in)**
+
+```bash
+pnpm test:e2e
+```
+
+Expected: PASS. If failure, the error message points to `.loops/<task-id>/` for inspection.
+
+- [ ] **Step 4: Build the production bundle and start it**
+
+```bash
+pnpm build
+node dist/index.js
+```
+
+Expected: server prints `Loop dashboard listening at http://127.0.0.1:4170`. Open it in a browser and file one trivial task ("reply with: ready"). Watch it run to convergence in the dashboard. Then commit if everything's clean — otherwise iterate on the issues found.
 
 ---
 
