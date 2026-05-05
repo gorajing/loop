@@ -2,6 +2,8 @@ import { Hono } from 'hono'
 import type { Queries } from '../../db/queries.js'
 import { layout } from '../views/layout.js'
 import { taskListPartial } from '../views/task-list.js'
+import { iterationPartial } from '../views/iteration.js'
+import { taskDetailPartial, taskMetaPartial } from '../views/task-detail.js'
 
 export function uiRoutes(deps: { queries: Queries }) {
   const app = new Hono()
@@ -44,6 +46,31 @@ export function uiRoutes(deps: { queries: Queries }) {
   })
 
   app.get('/tasks/list', (c) => c.html(taskListPartial(deps.queries.listTasks())))
+
+  app.get('/tasks/:id', (c) => {
+    const id = c.req.param('id')
+    const task = deps.queries.getTask(id)
+    if (!task) return c.html('<p class="text-red-400">Task not found.</p>', 404)
+    const iterations = deps.queries.listIterations(id)
+    const snapshotEventId = deps.queries.maxEventIdForTask(id)
+    return c.html(taskDetailPartial(task, iterations, snapshotEventId))
+  })
+
+  app.get('/tasks/:id/iterations', (c) => {
+    const id = c.req.param('id')
+    const task = deps.queries.getTask(id)
+    if (!task) return c.html('', 404)
+    const iterations = deps.queries.listIterations(id)
+    return c.html(iterations.map(iterationPartial).join(''))
+  })
+
+  app.get('/tasks/:id/meta', (c) => {
+    const id = c.req.param('id')
+    const task = deps.queries.getTask(id)
+    if (!task) return c.html('', 404)
+    const iterations = deps.queries.listIterations(id)
+    return c.html(taskMetaPartial(task, iterations))
+  })
 
   return app
 }
