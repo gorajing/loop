@@ -813,7 +813,10 @@ export function buildClaudePrompt(input: BuildClaudePromptInput): string {
 export function buildClaudeArgs(): string[] {
   // --print: non-interactive output; prompt is provided via stdin by runCli.
   // --no-session-persistence: don't write session files (we manage state ourselves).
-  return ['--print', '--no-session-persistence']
+  // --permission-mode acceptEdits: auto-accept file edits (the loop is implementation-shaped;
+  //   blocking on permission prompts would deadlock since there's no tty to answer them).
+  //   Codex on the other side runs --sandbox read-only as a counterweight — it cannot mutate.
+  return ['--print', '--no-session-persistence', '--permission-mode', 'acceptEdits']
 }
 ```
 
@@ -863,7 +866,9 @@ export function buildCodexArgs(): string[] {
   // exec: non-interactive subcommand; prompt is read from stdin (no positional arg, codex defaults to stdin).
   // --sandbox read-only: prevent Codex from editing files. The reviewer must not mutate state.
   // --color never: don't emit ANSI codes that would pollute output parsing.
-  return ['exec', '--sandbox', 'read-only', '--color', 'never']
+  // --skip-git-repo-check: codex defaults to refusing to run outside a git repo;
+  //   that's a UX guard for interactive use, not relevant when we're invoking it as a reviewer.
+  return ['exec', '--sandbox', 'read-only', '--skip-git-repo-check', '--color', 'never']
 }
 ```
 
@@ -1240,19 +1245,21 @@ export function makePublish(deps: PublishDeps) {
     // so a replayed event is byte-identical to what subscribers saw live.
     const ts = Date.now()
     const payloadStr = input.payload === undefined ? undefined : JSON.stringify(input.payload)
+    // Conditional spread because tsconfig has exactOptionalPropertyTypes: true —
+    // passing `undefined` to an optional field would be a type error.
     deps.queries.appendEvent({
       taskId: input.taskId,
-      iterationId: input.iterationId,
       kind: input.kind,
-      payload: payloadStr,
       ts,
+      ...(input.iterationId !== undefined && { iterationId: input.iterationId }),
+      ...(payloadStr !== undefined && { payload: payloadStr }),
     })
     deps.bus.publish({
       taskId: input.taskId,
-      iterationId: input.iterationId,
       kind: input.kind,
-      payload: input.payload, // object form for live subscribers
       ts,
+      ...(input.iterationId !== undefined && { iterationId: input.iterationId }),
+      ...(input.payload !== undefined && { payload: input.payload }),
     })
   }
 }
@@ -1504,13 +1511,14 @@ export async function runLoop(taskId: string, deps: LoopDeps): Promise<LoopResul
   const task = queries.getTask(taskId)
   if (!task) throw new Error(`task ${taskId} not found`)
 
-  queries.markTaskRunning(taskId)
-  publish({ taskId, kind: 'task_started' })
-
   const priorIterations: { claudeOutput: string; codexOutput: string }[] = []
   let i = 0
 
   try {
+    // Inside try so any failure here (DB write fails, publish throws) is caught
+    // and the task is properly marked failed instead of left in 'pending'/'running'.
+    queries.markTaskRunning(taskId)
+    publish({ taskId, kind: 'task_started' })
     while (i < task.maxIterations) {
       const claudePrompt = buildClaudePrompt({ task: task.prompt, priorIterations })
       const iter = queries.createIteration({ taskId, index: i, claudeInput: claudePrompt })
@@ -1726,7 +1734,7 @@ function setup() {
   const submitted: string[] = []
   const submitTask = async (id: string) => { submitted.push(id) }
   const app = createApp({ queries, bus, submitTask, loopsDir: '/tmp/loops-test' })
-  return { app, queries, submitted }
+  return { app, queries, submitted, bus } // bus exposed so SSE tests can publish live events
 }
 
 describe('POST /api/tasks', () => {
@@ -2023,21 +2031,58 @@ describe('GET /api/tasks/:id/events (SSE)', () => {
       return events
     }
 
-    // Should see the two replayed events first.
+    // Should see the two replayed events first, with replayed: true.
     const replayed = await readUntilEvents(2)
     expect(replayed[0]?.event).toBe('task_started')
+    expect(replayed[0]?.data.replayed).toBe(true)
     expect(replayed[1]?.event).toBe('iteration_started')
     expect(replayed[1]?.data.payload).toEqual({ index: 0 }) // parsed object, NOT string
     expect(replayed[1]?.data.ts).toBe(1001)
 
-    // Now publish a live event and assert it arrives.
+    // Now publish a live event (ts > maxReplayedTs) and assert it arrives.
     bus.publish({ taskId: task.id, kind: 'iteration_finished', payload: { status: 'done' }, ts: 9999 })
     const live = await readUntilEvents(1)
     expect(live[0]?.event).toBe('iteration_finished')
     expect(live[0]?.data.payload).toEqual({ status: 'done' })
     expect(live[0]?.data.ts).toBe(9999)
+    expect(live[0]?.data.replayed).toBe(false)
 
     // Tidy up.
+    await reader.cancel()
+  }, 5000)
+
+  it('does NOT drop events published between subscribe and history-drain (race window)', async () => {
+    // Regression: previous version subscribed AFTER replay, so any event published
+    // in that window was lost. Now subscribe-first + buffer + flush.
+    const { app, queries, bus } = setup()
+    const task = queries.createTask({ title: 'a', prompt: 'p', workingDir: '/tmp' })
+    queries.appendEvent({ taskId: task.id, kind: 'task_started', payload: undefined, ts: 1000 })
+
+    // Open SSE; immediately publish a live event before reading anything.
+    const res = await app.request(`/api/tasks/${task.id}/events`)
+    bus.publish({ taskId: task.id, kind: 'iteration_started', payload: { index: 0 }, ts: 2000 })
+
+    const reader = res.body!.getReader()
+    const decoder = new TextDecoder()
+    let buffer = ''
+    const events: Array<{ event: string; data: any }> = []
+    const start = Date.now()
+    while (events.length < 2 && Date.now() - start < 3000) {
+      const { value, done } = await reader.read()
+      if (done) break
+      buffer += decoder.decode(value, { stream: true })
+      const blocks = buffer.split('\n\n')
+      buffer = blocks.pop() ?? ''
+      for (const block of blocks) {
+        const eventLine = block.split('\n').find(l => l.startsWith('event: '))
+        const dataLine = block.split('\n').find(l => l.startsWith('data: '))
+        if (eventLine && dataLine) {
+          events.push({ event: eventLine.slice(7), data: JSON.parse(dataLine.slice(6)) })
+        }
+      }
+    }
+    // Both the persisted task_started AND the live iteration_started should arrive.
+    expect(events.map(e => e.event)).toEqual(['task_started', 'iteration_started'])
     await reader.cancel()
   }, 5000)
 })
@@ -2051,9 +2096,11 @@ import { streamSSE } from 'hono/streaming'
 import type { Queries } from '../../db/queries.js'
 import type { Bus } from '../../events/bus.js'
 
-// Canonical SSE wire shape for both replay and live: { id?, payload, ts }
-// where payload is the parsed object (NOT a JSON string). Clients always see
-// the same shape regardless of whether the event came from history or live.
+// Canonical SSE wire shape for both replay and live: { id, payload, ts, replayed }
+// `id` is the DB autoincrement event id, monotonically increasing. The client uses
+// it to dedupe (drop any live event whose id <= max id seen in replay).
+// `replayed: true` lets the client suppress side-effects (e.g. don't re-fire trigger
+// handlers on history) — see Task 5.2 for why this matters.
 function parsePayload(raw: string | null): unknown {
   if (raw === null) return undefined
   try { return JSON.parse(raw) } catch { return raw }
@@ -2068,22 +2115,42 @@ export function eventsRoutes(deps: { queries: Queries; bus: Bus }) {
     if (!task) return c.json({ error: 'not found' }, 404)
 
     return streamSSE(c, async (stream) => {
-      // Replay persisted events first so reconnecting clients see history.
+      // Subscribe FIRST, then drain history. This eliminates the race where an event
+      // published between `listEvents()` and `subscribe()` would be dropped.
+      // Live events that arrive during replay are buffered, then flushed in order.
+      // Server-side dedup by event ts: any buffered live event with ts <= maxReplayedTs
+      // is dropped (it would have been included in the replay).
+      let inReplay = true
+      const buffered: { kind: string; data: string }[] = []
+      let maxReplayedTs = 0
+
+      const unsub = deps.bus.subscribe(id, (e) => {
+        // Live events have no DB id; we synthesize ordering from ts.
+        const data = JSON.stringify({ payload: e.payload, ts: e.ts, replayed: false })
+        if (inReplay) {
+          buffered.push({ kind: e.kind, data })
+        } else {
+          stream.writeSSE({ event: e.kind, data }).catch(() => {})
+        }
+      })
+
       const past = deps.queries.listEvents(id)
       for (const e of past) {
+        maxReplayedTs = Math.max(maxReplayedTs, e.ts)
         await stream.writeSSE({
           event: e.kind,
-          data: JSON.stringify({ id: e.id, payload: parsePayload(e.payload), ts: e.ts }),
+          data: JSON.stringify({ id: e.id, payload: parsePayload(e.payload), ts: e.ts, replayed: true }),
         })
       }
 
-      // Subscribe for live updates. Live payloads are already objects, so no parse needed.
-      const unsub = deps.bus.subscribe(id, (e) => {
-        stream.writeSSE({
-          event: e.kind,
-          data: JSON.stringify({ payload: e.payload, ts: e.ts }),
-        }).catch(() => {})
-      })
+      // Flush buffered live events that aren't already covered by replay.
+      for (const buf of buffered) {
+        const parsed = JSON.parse(buf.data) as { ts: number }
+        if (parsed.ts > maxReplayedTs) {
+          await stream.writeSSE({ event: buf.kind, data: buf.data })
+        }
+      }
+      inReplay = false
 
       // Hold stream open until client disconnects.
       await new Promise<void>((resolve) => {
@@ -2205,11 +2272,10 @@ export function uiRoutes(deps: { queries: Queries }) {
       <h1 class="text-2xl mb-4">Loop Dashboard</h1>
       <!--
         Form submits as application/x-www-form-urlencoded (no hx-ext required).
-        On success, the API returns JSON with the new task id. We don't render that
-        directly — instead we use hx-on::after-request to trigger a refresh of the
-        task list, which polls /tasks/list every 5s anyway and now refreshes immediately.
+        hx-swap="none" prevents HTMX from swapping the JSON response into the form.
+        On success the after-request hook resets the form and triggers a list refresh.
       -->
-      <form hx-post="/api/tasks"
+      <form hx-post="/api/tasks" hx-swap="none"
             hx-on::after-request="if (event.detail.successful) { this.reset(); htmx.trigger('#tasks', 'refresh') }"
             class="border border-zinc-800 rounded p-4 mb-6 space-y-3">
         <input name="title" placeholder="Task title" required maxlength="200"
@@ -2302,33 +2368,73 @@ export function iterationPartial(iter: Iteration): string {
 
 - [ ] **Step 2: Write src/server/views/task-detail.ts**
 
+The structure here is critical to prevent an infinite refresh loop:
+- The OUTER `<div hx-ext="sse" sse-connect="...">` is rendered ONCE and never replaced. It owns the SSE connection.
+- An inner `<div id="iterations-${id}">` is the refresh target. HTMX `hx-get`s it on SSE triggers without disturbing the SSE connection.
+- The `hx-trigger` listens to chunk events too, but throttled (500ms) so frequent chunks don't hammer the server.
+- We filter trigger events using `from:closest [data-task-id]` and a small JS guard that ignores `replayed: true` events — so reconnecting clients don't re-trigger refreshes for already-rendered history.
+
 ```typescript
 import type { Task, Iteration } from '../../db/schema.js'
 import { escapeHtml } from './task-list.js'
 import { iterationPartial } from './iteration.js'
 
 export function taskDetailPartial(task: Task, iterations: Iteration[]): string {
-  return `<div hx-ext="sse" sse-connect="/api/tasks/${task.id}/events"
-              hx-get="/tasks/${task.id}" hx-trigger="sse:iteration_finished, sse:task_finished"
-              hx-swap="outerHTML">
+  return `<div hx-ext="sse" sse-connect="/api/tasks/${task.id}/events" data-task-id="${task.id}">
     <h3 class="text-xl mb-1">${escapeHtml(task.title)}</h3>
-    <div class="text-xs text-zinc-500 mb-1">Status: ${task.status} · ${iterations.length}/${task.maxIterations} iterations · cwd: ${escapeHtml(task.workingDir)}</div>
-    ${task.errorMessage ? `<div class="bg-red-900/40 border border-red-800 rounded p-2 text-sm mb-3">${escapeHtml(task.errorMessage)}</div>` : ''}
+    <div id="task-meta-${task.id}"
+         hx-get="/tasks/${task.id}/meta"
+         hx-trigger="sse:task_finished, sse:iteration_finished"
+         hx-swap="innerHTML">
+      ${taskMetaPartial(task, iterations)}
+    </div>
+    ${task.errorMessage ? `<div class="bg-red-900/40 border border-red-800 rounded p-2 text-sm mb-3" id="task-error-${task.id}">${escapeHtml(task.errorMessage)}</div>` : ''}
     <details class="mb-3" open>
       <summary class="cursor-pointer text-sm text-zinc-400">Original prompt</summary>
       <pre class="bg-zinc-900 p-2 rounded text-xs whitespace-pre-wrap mt-2">${escapeHtml(task.prompt)}</pre>
     </details>
-    <div>${iterations.map(iterationPartial).join('')}</div>
+    <!--
+      Iterations list refreshes on:
+      - Lifecycle events (immediate)
+      - claude_chunk / codex_chunk (throttled to 500ms so a fast-streaming CLI doesn't
+        cause a refresh storm; the iteration's persisted output keeps growing in DB).
+      Live-only via the data-replayed JS check below — replayed events should not retrigger.
+    -->
+    <div id="iterations-${task.id}"
+         hx-get="/tasks/${task.id}/iterations"
+         hx-trigger="sse:iteration_started, sse:iteration_finished, sse:claude_chunk throttle:500ms, sse:codex_chunk throttle:500ms"
+         hx-swap="innerHTML">
+      ${iterations.map(iterationPartial).join('')}
+    </div>
+    <script>
+      // Suppress refreshes triggered by replayed events. HTMX's sse extension fires
+      // CustomEvents on the element; we intercept and stop propagation if data.replayed === true.
+      (function() {
+        const root = document.currentScript.parentElement;
+        ['sse:claude_chunk','sse:codex_chunk','sse:iteration_started','sse:iteration_finished','sse:task_finished'].forEach(evtName => {
+          root.addEventListener(evtName, (e) => {
+            try {
+              const data = JSON.parse(e.detail.data || '{}');
+              if (data.replayed === true) e.stopImmediatePropagation();
+            } catch {}
+          }, true);
+        });
+      })();
+    </script>
   </div>`
+}
+
+export function taskMetaPartial(task: Task, iterations: Iteration[]): string {
+  return `<div class="text-xs text-zinc-500 mb-1">Status: <span class="font-bold">${task.status}</span> · ${iterations.length}/${task.maxIterations} iterations · cwd: ${escapeHtml(task.workingDir)}</div>`
 }
 ```
 
-- [ ] **Step 3: Add detail route to ui.ts**
+- [ ] **Step 3: Add detail and partial routes to ui.ts**
 
 In `src/server/routes/ui.ts`:
 
 ```typescript
-import { taskDetailPartial } from '../views/task-detail.js'
+import { taskDetailPartial, taskMetaPartial } from '../views/task-detail.js'
 
 // inside uiRoutes:
 app.get('/tasks/:id', (c) => {
@@ -2337,13 +2443,31 @@ app.get('/tasks/:id', (c) => {
   if (!task) return c.html('<p class="text-red-400">Task not found.</p>', 404)
   return c.html(taskDetailPartial(task, deps.queries.listIterations(id)))
 })
+
+app.get('/tasks/:id/iterations', (c) => {
+  const id = c.req.param('id')
+  const task = deps.queries.getTask(id)
+  if (!task) return c.html('', 404)
+  const iterations = deps.queries.listIterations(id)
+  return c.html(iterations.map(iterationPartial).join(''))
+})
+
+app.get('/tasks/:id/meta', (c) => {
+  const id = c.req.param('id')
+  const task = deps.queries.getTask(id)
+  if (!task) return c.html('', 404)
+  const iterations = deps.queries.listIterations(id)
+  return c.html(taskMetaPartial(task, iterations))
+})
 ```
+
+(Add `import { iterationPartial } from '../views/iteration.js'` at the top of `ui.ts`.)
 
 - [ ] **Step 4: Commit**
 
 ```bash
 git add src/server/views/iteration.ts src/server/views/task-detail.ts src/server/routes/ui.ts
-git commit -m "ui: task detail with SSE-driven refresh"
+git commit -m "ui: task detail with stable SSE wrapper, live chunk-driven refresh, replay-safe"
 ```
 
 ---
