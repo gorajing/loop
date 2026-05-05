@@ -300,21 +300,70 @@ git commit -m "db: drizzle schema for tasks, iterations, events"
 
 ```typescript
 import { resolve } from 'node:path'
-import { homedir } from 'node:os'
+import { z } from 'zod'
 
-export const config = {
-  port: Number(process.env.PORT ?? 4170),
-  dbPath: process.env.LOOP_DB_PATH ?? resolve(process.cwd(), 'loop-dashboard.db'),
-  loopsDir: process.env.LOOP_ARTIFACTS_DIR ?? resolve(process.cwd(), '.loops'),
-  claudeBin: process.env.LOOP_CLAUDE_BIN ?? 'claude',
-  codexBin: process.env.LOOP_CODEX_BIN ?? 'codex',
-  defaultMaxIterations: Number(process.env.LOOP_MAX_ITERATIONS ?? 10),
-  iterationTimeoutMs: Number(process.env.LOOP_ITERATION_TIMEOUT_MS ?? 30 * 60 * 1000),
-  // Operational backstop: refuse to queue more than N pending tasks at once.
-  // Without this, a script (or a stuck refresh button) could file unbounded work
-  // and burn the user's subscription cap quickly. See Operational Compliance Notes.
-  maxQueueDepth: Number(process.env.LOOP_MAX_QUEUE_DEPTH ?? 5),
-} as const
+// Validate env config at boot. Without this, `Number("oops")` silently becomes NaN
+// (disabling caps), `Number("-1")` flips off the queue cap, etc. Operational safety
+// comes from these caps actually being finite positive integers.
+const intInRange = (min: number, max: number) =>
+  z.coerce.number().int().min(min).max(max)
+
+const ConfigSchema = z.object({
+  PORT: intInRange(1, 65535).default(4170),
+  LOOP_DB_PATH: z.string().min(1).default(resolve(process.cwd(), 'loop-dashboard.db')),
+  LOOP_ARTIFACTS_DIR: z.string().min(1).default(resolve(process.cwd(), '.loops')),
+  LOOP_CLAUDE_BIN: z.string().min(1).default('claude'),
+  LOOP_CODEX_BIN: z.string().min(1).default('codex'),
+  LOOP_MAX_ITERATIONS: intInRange(1, 100).default(10),
+  LOOP_ITERATION_TIMEOUT_MS: intInRange(10_000, 6 * 60 * 60 * 1000).default(30 * 60 * 1000), // 10s..6h
+  LOOP_MAX_QUEUE_DEPTH: intInRange(1, 1000).default(5),
+})
+
+export type AppConfig = {
+  port: number
+  dbPath: string
+  loopsDir: string
+  claudeBin: string
+  codexBin: string
+  defaultMaxIterations: number
+  iterationTimeoutMs: number
+  maxQueueDepth: number
+}
+
+// Pure parse function — testable in-process without spawning subprocesses.
+// Throws on invalid input; CLI bootstrap converts to a friendly process.exit(1).
+export function parseConfig(env: NodeJS.ProcessEnv): AppConfig {
+  const parsed = ConfigSchema.parse(env)
+  return {
+    port: parsed.PORT,
+    dbPath: parsed.LOOP_DB_PATH,
+    loopsDir: parsed.LOOP_ARTIFACTS_DIR,
+    claudeBin: parsed.LOOP_CLAUDE_BIN,
+    codexBin: parsed.LOOP_CODEX_BIN,
+    defaultMaxIterations: parsed.LOOP_MAX_ITERATIONS,
+    iterationTimeoutMs: parsed.LOOP_ITERATION_TIMEOUT_MS,
+    maxQueueDepth: parsed.LOOP_MAX_QUEUE_DEPTH,
+  }
+}
+
+// Module-level singleton for app code. Tests should call parseConfig() with a
+// custom env instead of importing this — that way they don't blow up the test
+// process on invalid env (parse errors throw).
+function loadConfigOrExit(): AppConfig {
+  try {
+    return parseConfig(process.env)
+  } catch (e) {
+    if (e instanceof z.ZodError) {
+      console.error('Invalid LOOP_* env config:')
+      for (const issue of e.issues) console.error(`  ${issue.path.join('.')}: ${issue.message}`)
+    } else {
+      console.error('Failed to load config:', e)
+    }
+    process.exit(1)
+  }
+}
+
+export const config = loadConfigOrExit()
 ```
 
 - [ ] **Step 2: Write src/db/client.ts**
@@ -355,7 +404,60 @@ Expected: prints "Migrations applied." and creates `loop-dashboard.db`.
 
 ```bash
 git add src/config.ts src/db/client.ts src/db/migrate.ts
-git commit -m "db: client + migration runner"
+git commit -m "db: client + migration runner + validated env config"
+```
+
+- [ ] **Step 6: Add config validation tests**
+
+Create `tests/config.test.ts`:
+
+```typescript
+import { describe, it, expect } from 'vitest'
+import { parseConfig } from '../src/config.js'
+
+// parseConfig is a pure function over an env object. Tests run in-process.
+describe('parseConfig validation', () => {
+  it('rejects negative LOOP_MAX_QUEUE_DEPTH', () => {
+    expect(() => parseConfig({ LOOP_MAX_QUEUE_DEPTH: '-1' } as NodeJS.ProcessEnv)).toThrow()
+  })
+
+  it('rejects non-numeric LOOP_MAX_ITERATIONS', () => {
+    expect(() => parseConfig({ LOOP_MAX_ITERATIONS: 'oops' } as NodeJS.ProcessEnv)).toThrow()
+  })
+
+  it('rejects PORT > 65535', () => {
+    expect(() => parseConfig({ PORT: '99999' } as NodeJS.ProcessEnv)).toThrow()
+  })
+
+  it('rejects zero LOOP_ITERATION_TIMEOUT_MS', () => {
+    expect(() => parseConfig({ LOOP_ITERATION_TIMEOUT_MS: '0' } as NodeJS.ProcessEnv)).toThrow()
+  })
+
+  it('accepts an empty env (defaults applied)', () => {
+    const c = parseConfig({} as NodeJS.ProcessEnv)
+    expect(c.port).toBe(4170)
+    expect(c.maxQueueDepth).toBe(5)
+    expect(c.defaultMaxIterations).toBe(10)
+  })
+
+  it('accepts valid overrides', () => {
+    const c = parseConfig({
+      PORT: '5000',
+      LOOP_MAX_QUEUE_DEPTH: '3',
+      LOOP_MAX_ITERATIONS: '20',
+    } as NodeJS.ProcessEnv)
+    expect(c.port).toBe(5000)
+    expect(c.maxQueueDepth).toBe(3)
+    expect(c.defaultMaxIterations).toBe(20)
+  })
+})
+```
+
+Run: `pnpm test tests/config.test.ts` — expected: PASS (6 tests).
+
+```bash
+git add tests/config.test.ts
+git commit -m "config: validation tests for env spend-control settings"
 ```
 
 ### Task 1.3: Query helpers + tests
@@ -1677,13 +1779,17 @@ export async function runLoop(taskId: string, deps: LoopDeps): Promise<LoopResul
     publish({ taskId, kind: 'task_finished', payload: { status: 'needs_attention', reason: 'max_iterations' } })
     return { status: 'needs_attention', iterations: i, reason: 'max_iterations', errorMessage: msg }
   } catch (e) {
-    // Outer catch: only reached if a non-iteration failure occurs (e.g., a thrown error
-    // OUTSIDE the per-iteration try/catch above — currently mostly unreachable but kept
-    // as a defense in case future changes add code at this scope).
+    // Outer catch: defense for non-iteration failures (markTaskRunning fails, an init
+    // publish throws, etc.).
+    //
+    // CRITICAL ORDERING: mark the task failed FIRST, then best-effort publish.
+    // If we published before marking, and publish itself was the source of the throw
+    // (or a bus subscriber threw), the catch would re-throw and never mark the task.
+    // The whole point of this handler is to guarantee the task leaves the running state.
     const msg = e instanceof Error ? `${e.name}: ${e.message}` : String(e)
-    publish({ taskId, kind: 'error', payload: { message: msg } })
-    queries.markTaskFinished(taskId, 'failed', msg)
-    publish({ taskId, kind: 'task_finished', payload: { status: 'failed', reason: 'cli_throw' } })
+    try { queries.markTaskFinished(taskId, 'failed', msg) } catch { /* DB write must not block recovery */ }
+    try { publish({ taskId, kind: 'error', payload: { message: msg } }) } catch { /* best-effort */ }
+    try { publish({ taskId, kind: 'task_finished', payload: { status: 'failed', reason: 'cli_throw' } }) } catch { /* best-effort */ }
     return { status: 'failed', iterations: i, reason: 'cli_throw', errorMessage: msg }
   }
 }
@@ -2375,10 +2481,18 @@ git commit -m "server: SSE events endpoint with replay + live subscribe + canoni
 
 ```typescript
 // Note on script choices:
-// - htmx 2.x core
-// - htmx-ext-sse — the OFFICIAL SSE extension as a separate package on unpkg.
-//   (htmx 2 split extensions out; the old htmx.org/dist/ext/sse.js path does NOT serve in v2.)
-// - Tailwind via CDN (Play CDN) is fine for a localhost dev tool; we don't ship to prod.
+// - htmx 2.x core + htmx-ext-sse: the OFFICIAL SSE extension as a separate package on
+//   unpkg (htmx 2 split extensions out; the old /dist/ext/sse.js path does NOT serve in v2).
+// - Tailwind via Play CDN is acceptable for a localhost dev tool.
+//
+// CDN trust: this dashboard is privileged (can spawn CLIs in arbitrary working dirs).
+// We pin both versions AND use Subresource Integrity (SRI) hashes so a CDN compromise
+// or DNS hijack can't silently swap the script. Mismatch → browser refuses to execute.
+// SRI hashes are correct for the pinned versions below — bump together if you upgrade.
+// (Generate with: curl -s URL | openssl dgst -sha384 -binary | openssl base64 -A)
+//
+// Tailwind Play CDN does not publish stable SRI-friendly hashes; for v2 consider
+// vendoring Tailwind output via the CLI build step.
 export function layout(opts: { title: string; body: string }): string {
   return `<!doctype html>
 <html lang="en">
@@ -2386,8 +2500,12 @@ export function layout(opts: { title: string; body: string }): string {
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>${opts.title}</title>
-  <script src="https://unpkg.com/htmx.org@2.0.4/dist/htmx.min.js"></script>
-  <script src="https://unpkg.com/htmx-ext-sse@2.2.2/sse.js"></script>
+  <script src="https://unpkg.com/htmx.org@2.0.4/dist/htmx.min.js"
+          integrity="HTMX_SRI_HASH_HERE"
+          crossorigin="anonymous"></script>
+  <script src="https://unpkg.com/htmx-ext-sse@2.2.2/sse.js"
+          integrity="HTMX_SSE_SRI_HASH_HERE"
+          crossorigin="anonymous"></script>
   <script src="https://cdn.tailwindcss.com"></script>
 </head>
 <body class="bg-zinc-950 text-zinc-100 font-mono min-h-screen">
@@ -2396,6 +2514,21 @@ export function layout(opts: { title: string; body: string }): string {
 </html>`
 }
 ```
+
+- [ ] **Step 1b: Compute and inline real SRI hashes**
+
+The placeholders (`HTMX_SRI_HASH_HERE`, `HTMX_SSE_SRI_HASH_HERE`) MUST be replaced with the actual sha384 hashes for the pinned versions before committing. Browsers refuse to execute scripts with mismatched SRI.
+
+```bash
+HTMX_HASH="sha384-$(curl -sSL https://unpkg.com/htmx.org@2.0.4/dist/htmx.min.js | openssl dgst -sha384 -binary | openssl base64 -A)"
+HTMX_SSE_HASH="sha384-$(curl -sSL https://unpkg.com/htmx-ext-sse@2.2.2/sse.js | openssl dgst -sha384 -binary | openssl base64 -A)"
+echo "HTMX:     $HTMX_HASH"
+echo "HTMX-SSE: $HTMX_SSE_HASH"
+```
+
+Paste the printed values into `layout.ts` (replace the `HERE` placeholders).
+
+Verification: open the dashboard in a browser, check the console — no "Failed to find a valid digest" errors. If the hash is wrong, the script silently fails to load and HTMX/SSE break.
 
 - [ ] **Step 2: Write src/server/views/task-list.ts**
 
@@ -2780,9 +2913,15 @@ import { runLoop } from '../../src/orchestrator/loop.js'
 //
 // Gated by RUN_REAL_CLI_E2E=1 so unattended `pnpm test` doesn't burn subscription tokens.
 // Run explicitly via `pnpm test:e2e`.
+//
+// Test exercises the FULL loop shape, not just text I/O:
+//   - Claude with --permission-mode acceptEdits actually edits a file
+//   - Codex with --sandbox read-only reviews and emits the STATUS marker
+//   - Artifacts land on disk for both phases
 const skip = process.env.RUN_REAL_CLI_E2E !== '1'
 describe.skipIf(skip)('e2e smoke (real claude + codex)', () => {
-  it('runs a trivial task to convergence with status "done"', async () => {
+  it('runs a file-edit task to convergence with status "done"', async () => {
+    const { writeFileSync, readFileSync } = await import('node:fs')
     const sqlite = new Database(':memory:')
     sqlite.pragma('foreign_keys = ON')
     const db = drizzle(sqlite, { schema })
@@ -2790,11 +2929,14 @@ describe.skipIf(skip)('e2e smoke (real claude + codex)', () => {
     const queries = makeQueries(db)
     const bus = createBus()
     const loopsDir = mkdtempSync(join(tmpdir(), 'loop-e2e-'))
+    const workdir = mkdtempSync(join(tmpdir(), 'loop-e2e-workdir-'))
+    const targetFile = join(workdir, 'greeting.txt')
+    writeFileSync(targetFile, 'TODO: write a friendly greeting here\n')
 
     const task = queries.createTask({
-      title: 'smoke',
-      prompt: 'Reply with the single word: ready. Nothing else, no explanation.',
-      workingDir: tmpdir(),
+      title: 'edit greeting',
+      prompt: `In the file ${targetFile}, replace the TODO line with the literal text "Hello, world!" (no quotes). Make exactly that change and nothing else. When done, summarize what you changed.`,
+      workingDir: workdir,
       maxIterations: 3,
     })
 
@@ -2809,18 +2951,33 @@ describe.skipIf(skip)('e2e smoke (real claude + codex)', () => {
       )
     }
 
+    // Convergence
     expect(result.status).toBe('done')
     expect(result.reason).toBe('codex_done')
     expect(result.iterations).toBeGreaterThanOrEqual(1)
 
+    // Iteration state
     const iters = queries.listIterations(task.id)
-    expect(iters.length).toBeGreaterThanOrEqual(1)
     expect(iters.at(-1)?.codexStatus).toBe('done')
 
-    // Artifacts persisted to disk.
-    expect(existsSync(join(loopsDir, task.id, '00-claude-output.md'))).toBe(true)
-    expect(existsSync(join(loopsDir, task.id, '00-codex-output.md'))).toBe(true)
-  }, 10 * 60 * 1000) // 10min timeout — real CLI calls can be slow
+    // Artifacts persisted (both phases of at least the final iteration)
+    const lastIdx = String(iters.length - 1).padStart(2, '0')
+    expect(existsSync(join(loopsDir, task.id, `${lastIdx}-claude-output.md`))).toBe(true)
+    expect(existsSync(join(loopsDir, task.id, `${lastIdx}-codex-output.md`))).toBe(true)
+
+    // The actual file was edited (the core product behavior — Claude with
+    // acceptEdits permission mode can mutate files inside workingDir).
+    const finalContent = readFileSync(targetFile, 'utf8')
+    expect(finalContent).toContain('Hello, world!')
+    expect(finalContent).not.toContain('TODO')
+
+    // Codex did NOT mutate the workingDir (read-only sandbox enforcement).
+    // We can't easily prove this directly, but if codex had broken read-only,
+    // it could have, e.g., written its own file. Check no extras appeared.
+    const { readdirSync } = await import('node:fs')
+    const dirContents = readdirSync(workdir).sort()
+    expect(dirContents).toEqual(['greeting.txt']) // only the file we created exists
+  }, 15 * 60 * 1000) // 15min timeout — real CLI calls + file edits + iteration
 })
 ```
 
@@ -3031,7 +3188,9 @@ After all phases complete, verify:
 - **Queue cap.** `LOOP_MAX_QUEUE_DEPTH` (default 5) refuses new tasks when the pending queue is full. Returns `429 queue_full`. This is the operational backstop against unbounded subscription burn.
 - **No mid-loop cancellation in v1.** To stop a runaway loop: `Ctrl-C` the daemon. Stuck-running tasks recover to `failed` on next start.
 - **Per-iteration progress, not per-token.** The UI refreshes on iteration_started / iteration_finished. Within a single CLI run, we do NOT show streaming output — the iteration partial reads from DB which only gets the full output after each subprocess completes. True per-token streaming requires parsing `claude --print --output-format=stream-json` and persisting incrementally; deferred to v2. Chunk events ARE published and persisted (so the wiring is in place), but the UI deliberately does not subscribe to them since refreshing on each chunk would refetch identical data.
+- **Chunk callback errors are logged, not propagated.** `runCli` catches throws from `onChunk` to prevent stream-handler exceptions from crashing the process. The trade-off: if `publish()` ever throws inside a chunk handler, that single chunk event is lost (visible in console, not in DB). Per-iteration outputs are persisted via separate `queries.updateIteration()` calls (NOT via chunks), so this does not corrupt task state — only the live SSE chunk stream is best-effort.
 - **No global iteration budget.** `maxIterations` caps a single task; there's no per-day/per-session aggregate. Add explicitly if you find yourself queuing repeatedly.
+- **No browser-level UI tests in v1.** Server SSE shape is tested end-to-end, but the HTMX `hx-trigger` wiring, replay-suppression script, and visual reconnect behavior are not covered by automated tests. Test manually via Phase 7.2 Step 4. Adding Playwright is a v2 task — meaningful build cost for the first pass.
 
 ---
 
