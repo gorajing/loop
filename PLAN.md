@@ -33,7 +33,7 @@
 ## File Structure
 
 ```
-loop-dashboard/
+loop/
 ├── PLAN.md                          # this file
 ├── README.md
 ├── package.json
@@ -100,7 +100,7 @@ loop-dashboard/
 - [ ] **Step 1: Initialize package.json**
 
 ```bash
-cd /Users/jinchoi/Code/loop-dashboard
+cd /Users/jinchoi/Code/loop
 pnpm init
 ```
 
@@ -108,7 +108,7 @@ Edit `package.json` to:
 
 ```json
 {
-  "name": "loop-dashboard",
+  "name": "loop",
   "version": "0.1.0",
   "type": "module",
   "private": true,
@@ -167,8 +167,8 @@ node_modules/
 dist/
 .loops/
 # SQLite: WAL mode creates -wal and -shm sidecar files alongside the .db.
-loop-dashboard.db
-loop-dashboard.db-*
+loop.db
+loop.db-*
 *.db-journal
 .env
 .env.local
@@ -275,7 +275,7 @@ export default defineConfig({
   dialect: 'sqlite',
   schema: './src/db/schema.ts',
   out: './src/db/migrations',
-  dbCredentials: { url: './loop-dashboard.db' },
+  dbCredentials: { url: './loop.db' },
 })
 ```
 
@@ -313,7 +313,7 @@ const intInRange = (min: number, max: number) =>
 
 const ConfigSchema = z.object({
   PORT: intInRange(1, 65535).default(4170),
-  LOOP_DB_PATH: z.string().min(1).default(resolve(process.cwd(), 'loop-dashboard.db')),
+  LOOP_DB_PATH: z.string().min(1).default(resolve(process.cwd(), 'loop.db')),
   LOOP_ARTIFACTS_DIR: z.string().min(1).default(resolve(process.cwd(), '.loops')),
   LOOP_CLAUDE_BIN: z.string().min(1).default('claude'),
   LOOP_CODEX_BIN: z.string().min(1).default('codex'),
@@ -414,7 +414,7 @@ console.log('Migrations applied.')
 pnpm db:migrate
 ```
 
-Expected: prints "Migrations applied." and creates `loop-dashboard.db`.
+Expected: prints "Migrations applied." and creates `loop.db`.
 
 - [ ] **Step 5: Commit**
 
@@ -3111,7 +3111,7 @@ git commit -m "test: e2e smoke against real claude + codex"
 - [ ] **Step 1: Write README.md**
 
 ````markdown
-# loop-dashboard
+# loop
 
 Local web dashboard for orchestrating Claude↔Codex iterative review loops. Uses your existing CLI subscriptions (no API keys).
 
@@ -3146,7 +3146,7 @@ Environment variables (all optional):
 | Variable | Default | Purpose |
 |---|---|---|
 | `PORT` | `4170` | HTTP port (always bound to 127.0.0.1) |
-| `LOOP_DB_PATH` | `./loop-dashboard.db` | SQLite file location |
+| `LOOP_DB_PATH` | `./loop.db` | SQLite file location |
 | `LOOP_ARTIFACTS_DIR` | `./.loops` | Where iteration artifacts are written |
 | `LOOP_CLAUDE_BIN` | `claude` | Path or name of Claude CLI |
 | `LOOP_CODEX_BIN` | `codex` | Path or name of Codex CLI |
