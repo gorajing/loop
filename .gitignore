@@ -1,0 +1,11 @@
+node_modules/
+dist/
+.loops/
+# SQLite: WAL mode creates -wal and -shm sidecar files alongside the .db.
+loop.db
+loop.db-*
+*.db-journal
+.env
+.env.local
+.DS_Store
+coverage/
