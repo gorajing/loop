@@ -28,10 +28,11 @@ const submitTask = (id: string): void => {
 // the rest cancelled with a clear reason — they're still in the DB for the user to
 // re-submit manually, but we won't silently burn the queue with a stale backlog.
 //
-// Recovery transitions also persist a task_finished event in the DB so the SSE
-// replay-on-reconnect path surfaces them. Without this, a dashboard left open
-// across a restart would replay the OLD events (which end mid-loop, no terminal
-// event) and the detail pane would stay stuck on 'running' until manual reload.
+// Recovery transitions also persist task_finished + iteration_finished events in
+// the DB so the SSE replay-on-reconnect path surfaces them. Without this, a
+// dashboard left open across a restart would replay the OLD events (which end
+// mid-loop, no terminal event) and the detail pane would stay stuck on 'running'
+// with the in-flight iteration showing 'pending' until manual reload.
 // Direct queries.appendEvent here (rather than via the bus) is correct because
 // the server hasn't started yet — there are no live subscribers to notify.
 function recordRecoveryEvent(taskId: string, status: 'failed' | 'cancelled', reason: string) {
@@ -44,6 +45,41 @@ function recordRecoveryEvent(taskId: string, status: 'failed' | 'cancelled', rea
 }
 for (const task of queries.listTasks()) {
   if (task.status === 'running') {
+    // Two crash windows produce stale iteration UI without recovery events:
+    //
+    //   1. process died with codexStatus == null (truly mid-flight):
+    //      - DB row needs codexStatus='failed', finishedAt set
+    //      - No iteration_finished event persisted
+    //
+    //   2. process died AFTER updateIteration (codexStatus set) but BEFORE the
+    //      publish of iteration_finished — task status still 'running' because
+    //      runLoop never reached its terminal block:
+    //      - DB row is internally consistent
+    //      - But no iteration_finished event in history
+    //
+    // Distinguishing these two cases at recovery time requires a "has event"
+    // query. Cheaper: emit iteration_finished for EVERY iteration in the
+    // recovered task. If the event was already there (case 2 didn't happen),
+    // the duplicate is harmless — the SSE replay-suppression script dedupes
+    // by monotonic event id, so an already-shown iteration just re-fetches
+    // /tasks/:id/iterations once with the same data. Idempotent.
+    for (const iter of queries.listIterations(task.id)) {
+      const ts = Date.now()
+      const wasUnfinished = iter.codexStatus == null
+      if (wasUnfinished) {
+        queries.updateIteration(iter.id, { codexStatus: 'failed', finishedAt: ts })
+      }
+      queries.appendEvent({
+        taskId: task.id,
+        iterationId: iter.id,
+        kind: 'iteration_finished',
+        ts,
+        payload: JSON.stringify({
+          status: wasUnfinished ? 'failed' : (iter.codexStatus ?? 'failed'),
+          reason: wasUnfinished ? 'process_restart' : 'recovery_replay',
+        }),
+      })
+    }
     queries.markTaskFinished(task.id, 'failed', 'Process restarted while task was running.')
     recordRecoveryEvent(task.id, 'failed', 'process_restart')
   }

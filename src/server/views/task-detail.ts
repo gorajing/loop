@@ -55,6 +55,28 @@ export function taskDetailPartial(task: Task, iterations: Iteration[], snapshotE
       (function() {
         const root = document.currentScript.parentElement;
         let lastSeenId = Number(root.dataset.snapshotEventId || 0);
+        // Pending advances are coalesced via queueMicrotask so sibling dispatches
+        // of the SAME SSE message see the same lastSeenId. htmx-ext-sse dispatches
+        // each SSE message synchronously to every registered hx-trigger consumer
+        // (e.g. our meta div AND iterations div both listen for sse:iteration_*).
+        // If we advanced lastSeenId in the first dispatch, the SECOND dispatch's
+        // suppression check would see id <= lastSeenId and stop the propagation —
+        // leaving one of the targets stale for replayed events that fire during
+        // a reconnect gap. Deferring the advance until the microtask runs (after
+        // every sibling dispatch in this tick has fired) avoids the cross-target
+        // suppression race.
+        const pendingMaxId = { v: -1 };
+        const advanceIfHigher = (id) => {
+          if (id > pendingMaxId.v) pendingMaxId.v = id;
+          if (pendingMaxId.v > lastSeenId && pendingMaxId.scheduled !== true) {
+            pendingMaxId.scheduled = true;
+            queueMicrotask(() => {
+              if (pendingMaxId.v > lastSeenId) lastSeenId = pendingMaxId.v;
+              pendingMaxId.v = -1;
+              pendingMaxId.scheduled = false;
+            });
+          }
+        };
         // Include every event kind we drive HTMX refreshes from. Missing one means
         // a replayed copy of that event re-fires a redundant /tasks/:id/* refetch
         // every time the stream reconnects.
@@ -80,7 +102,7 @@ export function taskDetailPartial(task: Task, iterations: Iteration[], snapshotE
                 e.stopImmediatePropagation();
                 return;
               }
-              if (id > lastSeenId) lastSeenId = id;
+              advanceIfHigher(id);
             } catch {
               // Defensive: any parse failure → suppress to avoid driving HTMX
               // off bogus state.
