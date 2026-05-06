@@ -27,9 +27,25 @@ const submitTask = (id: string): void => {
 // If there are more pending than the queue capacity, recover up to the cap and mark
 // the rest cancelled with a clear reason — they're still in the DB for the user to
 // re-submit manually, but we won't silently burn the queue with a stale backlog.
+//
+// Recovery transitions also persist a task_finished event in the DB so the SSE
+// replay-on-reconnect path surfaces them. Without this, a dashboard left open
+// across a restart would replay the OLD events (which end mid-loop, no terminal
+// event) and the detail pane would stay stuck on 'running' until manual reload.
+// Direct queries.appendEvent here (rather than via the bus) is correct because
+// the server hasn't started yet — there are no live subscribers to notify.
+function recordRecoveryEvent(taskId: string, status: 'failed' | 'cancelled', reason: string) {
+  queries.appendEvent({
+    taskId,
+    kind: 'task_finished',
+    ts: Date.now(),
+    payload: JSON.stringify({ status, reason }),
+  })
+}
 for (const task of queries.listTasks()) {
   if (task.status === 'running') {
     queries.markTaskFinished(task.id, 'failed', 'Process restarted while task was running.')
+    recordRecoveryEvent(task.id, 'failed', 'process_restart')
   }
 }
 const pending = queries.listPendingTaskIds()
@@ -40,6 +56,7 @@ for (const id of pending) {
   } catch (e) {
     if (e && typeof e === 'object' && 'code' in e && (e as { code: unknown }).code === 'queue_full') {
       queries.markTaskFinished(id, 'cancelled', 'Recovery skipped: queue cap reached during startup. Resubmit manually.')
+      recordRecoveryEvent(id, 'cancelled', 'queue_full_at_recovery')
       console.warn(`Skipped recovery of task ${id}: queue cap reached.`)
     } else {
       throw e

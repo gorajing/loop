@@ -20,7 +20,7 @@ export function taskDetailPartial(task: Task, iterations: Iteration[], snapshotE
     -->
     <div id="task-meta-${task.id}"
          hx-get="/tasks/${task.id}/meta"
-         hx-trigger="sse:task_finished, sse:iteration_finished, sse:error"
+         hx-trigger="sse:task_started, sse:iteration_started, sse:iteration_finished, sse:task_finished, sse:error"
          hx-swap="innerHTML">
       ${taskMetaPartial(task, iterations)}
     </div>
@@ -65,7 +65,7 @@ export function taskDetailPartial(task: Task, iterations: Iteration[], snapshotE
         // data.id is undefined. We MUST NOT advance lastSeenId based on that —
         // a previous version fell back to MAX_SAFE_INTEGER and poisoned the
         // dedup so every subsequent replay was incorrectly suppressed.
-        ['sse:iteration_started','sse:iteration_finished','sse:task_finished','sse:error'].forEach(evtName => {
+        ['sse:task_started','sse:iteration_started','sse:iteration_finished','sse:task_finished','sse:error'].forEach(evtName => {
           root.addEventListener(evtName, (e) => {
             try {
               const data = JSON.parse(e.detail && e.detail.data ? e.detail.data : '{}');
