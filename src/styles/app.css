@@ -1,0 +1,6 @@
+@import "tailwindcss";
+
+/* Tailwind 4 scans content automatically via @source directives or the
+   @content config; we use explicit @source since views are in TypeScript files. */
+@source "../server/views/**/*.ts";
+@source "../server/routes/**/*.ts";

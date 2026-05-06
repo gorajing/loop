@@ -1,12 +1,33 @@
 import { Hono } from 'hono'
+import { readFileSync } from 'node:fs'
+import { resolve } from 'node:path'
 import type { Queries } from '../../db/queries.js'
 import { layout } from '../views/layout.js'
 import { taskListPartial } from '../views/task-list.js'
 import { iterationPartial } from '../views/iteration.js'
 import { taskDetailPartial, taskMetaPartial } from '../views/task-detail.js'
 
+// Locate public/app.css relative to the project root. Both `tsx watch src/index.ts`
+// (dev) and `node dist/index.js` (prod) run with cwd at the repo root, so this
+// resolves correctly in both. Read once at module load — the CSS file is committed
+// after `pnpm css:build` runs, and the dev/build scripts always rebuild it first.
+const APP_CSS_PATH = resolve(process.cwd(), 'public/app.css')
+
 export function uiRoutes(deps: { queries: Queries }) {
   const app = new Hono()
+
+  // Vendored Tailwind CSS — see views/layout.ts for the rationale on dropping the
+  // CDN script. Read lazily inside the handler (not at module load) so tests that
+  // don't run css:build don't fail. ENOENT becomes a 500 with a clear message.
+  app.get('/app.css', (c) => {
+    try {
+      const css = readFileSync(APP_CSS_PATH, 'utf8')
+      return c.body(css, 200, { 'content-type': 'text/css; charset=utf-8', 'cache-control': 'public, max-age=300' })
+    } catch (e) {
+      const msg = e instanceof Error ? e.message : String(e)
+      return c.body(`/* app.css missing — run pnpm css:build (${msg}) */`, 500, { 'content-type': 'text/css' })
+    }
+  })
 
   app.get('/', (c) => {
     const tasks = deps.queries.listTasks()
