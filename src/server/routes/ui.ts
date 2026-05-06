@@ -49,10 +49,23 @@ export function uiRoutes(deps: { queries: Queries }) {
 
   app.get('/tasks/:id', (c) => {
     const id = c.req.param('id')
+    // Snapshot the event id BEFORE reading task/iteration state. The replay-
+    // suppression script seeded with this id treats events with id <= snapshot as
+    // "already shown". If we took the snapshot AFTER reading state, an event
+    // appended between reads and snapshot (e.g., task_finished posted while we
+    // were rendering) would be persisted with id <= snapshot, then be incorrectly
+    // suppressed during replay — leaving the detail pane stuck on stale state
+    // (e.g., still 'running' after the loop completed) until the user reloaded.
+    //
+    // Taking it first guarantees: snapshot ≤ everything we read. Any event with
+    // id > snapshot was published AFTER our state read, so its replay correctly
+    // triggers a refresh. The opposite race (event arrives between snapshot and
+    // reads → state already reflects it AND the replay also fires) costs at most
+    // one redundant refresh, which is harmless.
+    const snapshotEventId = deps.queries.maxEventIdForTask(id)
     const task = deps.queries.getTask(id)
     if (!task) return c.html('<p class="text-red-400">Task not found.</p>', 404)
     const iterations = deps.queries.listIterations(id)
-    const snapshotEventId = deps.queries.maxEventIdForTask(id)
     return c.html(taskDetailPartial(task, iterations, snapshotEventId))
   })
 
