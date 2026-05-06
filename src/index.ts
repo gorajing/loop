@@ -100,6 +100,28 @@ for (const id of pending) {
   }
 }
 
+// Backfill missing terminal events. Narrow but real crash window: previous process
+// called markTaskFinished('done' | 'needs_attention' | 'failed' | 'cancelled') and
+// died BEFORE publishing the matching task_finished event. The DB status is
+// terminal so the running-recovery loop above skips it, but a dashboard left open
+// across the restart would reconnect and replay only the OLD events (no terminal
+// event in history), so the meta partial never refreshes off 'running' until the
+// user manually reloads. Append a task_finished event for any terminal task whose
+// last event is not already task_finished.
+const TERMINAL_STATUSES = new Set(['done', 'needs_attention', 'failed', 'cancelled'])
+for (const task of queries.listTasks()) {
+  if (!TERMINAL_STATUSES.has(task.status)) continue
+  const events = queries.listEvents(task.id)
+  const last = events.at(-1)
+  if (last?.kind === 'task_finished') continue
+  queries.appendEvent({
+    taskId: task.id,
+    kind: 'task_finished',
+    ts: Date.now(),
+    payload: JSON.stringify({ status: task.status, reason: 'recovery_backfill' }),
+  })
+}
+
 const app = createApp({
   queries, bus, loopsDir: config.loopsDir, submitTask,
 })

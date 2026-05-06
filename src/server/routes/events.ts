@@ -53,17 +53,27 @@ export function eventsRoutes(deps: { queries: Queries; bus: Bus }) {
       })
 
       // Abort handling for the entire SSE lifetime: register a synchronous resolve
-      // promise BEFORE replay starts. If the client disconnects during replay, the
-      // signal fires and the promise resolves, which we race against the replay/hold.
-      // Without this, the previous code only added the abort listener AFTER replay,
-      // so a disconnect mid-replay (large history) would attach addEventListener
-      // *after* the abort already fired — listener never runs → promise hangs forever
-      // → finally never runs → bus subscriber leaks and writes future events into a
-      // dead stream.
+      // promise BEFORE replay starts. We race TWO disconnect signals:
+      //
+      //   (a) c.req.raw.signal — fires when the request itself is aborted
+      //       (e.g. AbortController.abort() on the client, browser navigates away).
+      //
+      //   (b) stream.onAbort — fires when the response body is cancelled at the
+      //       stream layer (e.g. ReadableStream.cancel() in tests; some Hono
+      //       runtimes route disconnects through this path rather than the
+      //       request signal).
+      //
+      // We need both. Earlier code only listened to the request signal, so any
+      // path that dropped only the response body left the bus subscriber leaked
+      // — finally{unsub()} never ran and future events wrote to a dead stream.
       const signal = c.req.raw.signal
       const aborted = new Promise<void>((resolve) => {
         if (signal.aborted) return resolve()
         signal.addEventListener('abort', () => resolve(), { once: true })
+        // stream.onAbort is the Hono-side hook for response-body cancellation.
+        // Some streamSSE implementations forward request aborts here too; either
+        // way we resolve once and the promise settles via whichever fires first.
+        stream.onAbort(() => resolve())
       })
 
       try {
