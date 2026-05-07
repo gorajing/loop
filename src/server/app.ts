@@ -1,6 +1,7 @@
 import { Hono } from 'hono'
 import type { Queries } from '../db/queries.js'
 import type { Bus } from '../events/bus.js'
+import type { RecentProject } from '../projects/discover.js'
 import { tasksRoutes } from './routes/tasks.js'
 import { eventsRoutes } from './routes/events.js'
 import { uiRoutes } from './routes/ui.js'
@@ -20,6 +21,13 @@ export interface AppDeps {
    * realpath-canonicalizing roots before passing them in.
    */
   browseRoots: string[]
+  /**
+   * Override the recent-projects discovery used by the home page's <datalist>.
+   * Tests pass a stub so the dashboard doesn't depend on the developer's
+   * actual ~/.claude/projects directory. Production omits it; uiRoutes
+   * defaults to the real discoverRecentProjects().
+   */
+  discoverProjects?: () => readonly RecentProject[]
 }
 
 // CSRF guard + DNS-rebinding defense for state-changing methods.
@@ -77,6 +85,13 @@ export function createApp(deps: AppDeps): Hono {
   app.route('/api/tasks', eventsRoutes({ queries: deps.queries, bus: deps.bus }))
   app.route('/api/browse', browseRoutes({ browseRoots: deps.browseRoots }))
   app.get('/api/health', (c) => c.json({ ok: true }))
-  app.route('/', uiRoutes({ queries: deps.queries }))
+  // exactOptionalPropertyTypes: only set discoverProjects when explicitly
+  // provided. Spreading undefined into the object would fail the `() => ...`
+  // type check on the property, even though it's marked optional.
+  app.route('/', uiRoutes(
+    deps.discoverProjects
+      ? { queries: deps.queries, discoverProjects: deps.discoverProjects }
+      : { queries: deps.queries },
+  ))
   return app
 }

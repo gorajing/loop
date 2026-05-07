@@ -3,9 +3,10 @@ import { readFileSync } from 'node:fs'
 import { resolve } from 'node:path'
 import type { Queries } from '../../db/queries.js'
 import { layout } from '../views/layout.js'
-import { taskListPartial } from '../views/task-list.js'
+import { taskListPartial, escapeHtml } from '../views/task-list.js'
 import { iterationPartial } from '../views/iteration.js'
 import { taskDetailPartial, taskMetaPartial } from '../views/task-detail.js'
+import { discoverRecentProjects, type RecentProject } from '../../projects/discover.js'
 
 // Locate public/app.css relative to the project root. Both `tsx watch src/index.ts`
 // (dev) and `node dist/index.js` (prod) run with cwd at the repo root, so this
@@ -13,8 +14,19 @@ import { taskDetailPartial, taskMetaPartial } from '../views/task-detail.js'
 // after `pnpm css:build` runs, and the dev/build scripts always rebuild it first.
 const APP_CSS_PATH = resolve(process.cwd(), 'public/app.css')
 
-export function uiRoutes(deps: { queries: Queries }) {
+export interface UiRoutesDeps {
+  queries: Queries
+  /**
+   * Override the recent-projects discovery. Tests pass a stub so the dashboard
+   * doesn't depend on the developer's actual ~/.claude/projects directory.
+   * Defaults to the real discoverRecentProjects().
+   */
+  discoverProjects?: () => readonly RecentProject[]
+}
+
+export function uiRoutes(deps: UiRoutesDeps) {
   const app = new Hono()
+  const discover = deps.discoverProjects ?? discoverRecentProjects
 
   // Vendored Tailwind CSS — see views/layout.ts for the rationale on dropping the
   // CDN script. Read lazily inside the handler (not at module load) so tests that
@@ -31,6 +43,20 @@ export function uiRoutes(deps: { queries: Queries }) {
 
   app.get('/', (c) => {
     const tasks = deps.queries.listTasks()
+    // Defense-in-depth: discoverRecentProjects is already resilient (returns []
+    // on missing ~/.claude/projects), but if a future change ever lets an
+    // unexpected error escape, we want to render the page without the datalist
+    // rather than 500 the home page. The seam (deps.discoverProjects) is the
+    // primary mechanism — this try/catch is a backstop only.
+    let recentProjects: readonly RecentProject[] = []
+    try {
+      recentProjects = discover()
+    } catch {
+      recentProjects = []
+    }
+    const datalistOptions = recentProjects
+      .map((p) => `<option value="${escapeHtml(p.cwd)}"></option>`)
+      .join('')
     const body = `
       <h1 class="text-2xl mb-4">Loop Dashboard</h1>
       <!--
@@ -46,8 +72,15 @@ export function uiRoutes(deps: { queries: Queries }) {
         <textarea name="prompt" placeholder="Task prompt for Claude" required rows="6"
                   class="w-full bg-zinc-900 border border-zinc-700 rounded px-3 py-2"></textarea>
         <div class="flex gap-2">
-          <input name="workingDir" placeholder="Working directory (absolute path)" required
-                 class="flex-1 bg-zinc-900 border border-zinc-700 rounded px-3 py-2" />
+          <div class="flex-1 relative">
+            <input name="workingDir" id="workingDir" required list="recent-projects"
+                   placeholder="Working directory (absolute path)"
+                   class="w-full bg-zinc-900 border border-zinc-700 rounded px-3 py-2" />
+            <datalist id="recent-projects">${datalistOptions}</datalist>
+          </div>
+          <button type="button"
+                  class="bg-zinc-800 hover:bg-zinc-700 px-3 rounded"
+                  onclick="openBrowse()">Browse&hellip;</button>
           <input name="maxIterations" type="number" placeholder="Max iter (default 10)" min="1" max="100"
                  class="w-40 bg-zinc-900 border border-zinc-700 rounded px-3 py-2" />
         </div>
@@ -62,7 +95,80 @@ export function uiRoutes(deps: { queries: Queries }) {
           <h2 class="text-lg mb-2">Detail</h2>
           <div id="detail" class="text-zinc-400">Select a task to see iteration progress.</div>
         </section>
-      </div>`
+      </div>
+      <!--
+        Browse modal lives at the end of the body, OUTSIDE the form. The
+        #browse-panel container is intentionally a passive shell — we trigger
+        loads through htmx.ajax() in JS, NOT through hx-get on the element.
+        HTMX captures hx-get when it processes an element and doesn't re-read
+        after setAttribute, so the seeded path would have been ignored on
+        every openBrowse() call after the first.
+      -->
+      <div id="browse-modal" class="fixed inset-0 bg-black/70 hidden items-center justify-center z-50">
+        <div class="bg-zinc-900 border border-zinc-700 rounded p-4 w-full max-w-2xl">
+          <div class="flex items-center justify-between mb-3">
+            <h3 class="text-lg">Select working directory</h3>
+            <button type="button" class="text-zinc-400 hover:text-zinc-100"
+                    onclick="closeBrowse()">&times;</button>
+          </div>
+          <div id="browse-panel"></div>
+          <div class="flex justify-end gap-2 mt-3">
+            <button type="button" class="bg-zinc-800 hover:bg-zinc-700 px-3 py-1 rounded"
+                    onclick="closeBrowse()">Cancel</button>
+            <button type="button" class="bg-emerald-600 hover:bg-emerald-500 px-3 py-1 rounded"
+                    onclick="selectBrowsedFolder()">Select this folder</button>
+          </div>
+        </div>
+      </div>
+      <script>
+      (function () {
+        var modal = document.getElementById('browse-modal');
+        var input = document.getElementById('workingDir');
+        if (!modal || !input) return;
+
+        window.openBrowse = function openBrowse() {
+          // Seed the modal with the input's current value if it's an absolute path.
+          // Otherwise let the server pick the first allowlist root.
+          var v = input.value;
+          var seed = (typeof v === 'string' && v.charAt(0) === '/') ? v : '';
+          var url = seed ? '/api/browse?path=' + encodeURIComponent(seed) : '/api/browse';
+          modal.classList.remove('hidden');
+          modal.classList.add('flex');
+          // Issue the request directly via htmx.ajax. This bypasses HTMX's
+          // attribute caching: setAttribute('hx-get', url) on an already-
+          // initialized element is a no-op for the next trigger because HTMX
+          // captured the original value at element processing time. htmx.ajax
+          // takes the URL as a parameter and processes the response into
+          // #browse-panel, so the seeded path is honored on every call. HTMX
+          // automatically processes the swapped-in HTML, so subdir-navigation
+          // buttons inside the partial keep working.
+          htmx.ajax('GET', url, { target: '#browse-panel', swap: 'innerHTML' });
+        };
+
+        window.closeBrowse = function closeBrowse() {
+          modal.classList.add('hidden');
+          modal.classList.remove('flex');
+        };
+
+        window.selectBrowsedFolder = function selectBrowsedFolder() {
+          var panel = modal.querySelector('.browse-panel');
+          if (!panel) return;
+          var path = panel.getAttribute('data-current-path');
+          if (typeof path === 'string' && path.length > 0) {
+            input.value = path;
+          }
+          closeBrowse();
+        };
+
+        // Close on background click + Esc.
+        modal.addEventListener('click', function (e) {
+          if (e.target === modal) closeBrowse();
+        });
+        document.addEventListener('keydown', function (e) {
+          if (!modal.classList.contains('hidden') && e.key === 'Escape') closeBrowse();
+        });
+      })();
+      </script>`
     return c.html(layout({ title: 'Loop Dashboard', body }))
   })
 
