@@ -4,3 +4,1188 @@
    @content config; we use explicit @source since views are in TypeScript files. */
 @source "../server/views/**/*.ts";
 @source "../server/routes/**/*.ts";
+
+/* =====================================================================
+   Loop Dashboard — Design tokens
+   Ported verbatim from /tmp/design-handoff/loop/project/styles.css.
+
+   Ivory palette — Anthropic-feel. Warm paper background, deep ink text,
+   coral as the load-bearing accent. OKLCH used so every step is
+   perceptually even.
+
+   In Tailwind 4, tokens declared inside @theme automatically generate
+   matching CSS custom properties (e.g. --color-bg) AND utility classes
+   (e.g. bg-bg, text-text-soft) on the documented namespaces. We rely on
+   that rather than duplicating the variables in :root.
+   ===================================================================== */
+
+@theme {
+  /* ---- colors ----
+     Tailwind 4 reads --color-* and emits utilities like bg-bg,
+     text-text-soft, border-line-strong, bg-status-running-bg, etc. */
+
+  /* Page + surfaces */
+  --color-bg:          oklch(97.2% 0.012 80);
+  --color-surface-1:   oklch(99% 0.008 80);
+  --color-surface-2:   oklch(94% 0.016 80);
+  --color-surface-3:   oklch(91% 0.020 80);
+
+  /* Lines */
+  --color-line:        oklch(88% 0.018 80);
+  --color-line-strong: oklch(74% 0.022 80);
+
+  /* Text */
+  --color-text:        oklch(24% 0.020 60);
+  --color-text-soft:   oklch(40% 0.020 60);
+  --color-text-mute:   oklch(54% 0.020 60);
+  --color-text-faint:  oklch(66% 0.020 60);
+
+  /* Status — pending */
+  --color-status-pending-fg:   oklch(48% 0.022 60);
+  --color-status-pending-bg:   oklch(92% 0.020 78);
+  --color-status-pending-line: oklch(82% 0.022 78);
+
+  /* Status — running */
+  --color-status-running-fg:   oklch(50% 0.130 235);
+  --color-status-running-bg:   oklch(94% 0.045 235);
+  --color-status-running-line: oklch(78% 0.080 235);
+
+  /* Status — done */
+  --color-status-done-fg:   oklch(48% 0.115 160);
+  --color-status-done-bg:   oklch(94% 0.040 160);
+  --color-status-done-line: oklch(78% 0.080 160);
+
+  /* Status — needs attention */
+  --color-status-attention-fg:   oklch(56% 0.150 65);
+  --color-status-attention-bg:   oklch(94% 0.060 78);
+  --color-status-attention-line: oklch(82% 0.090 75);
+
+  /* Status — failed */
+  --color-status-failed-fg:   oklch(52% 0.180 28);
+  --color-status-failed-bg:   oklch(94% 0.045 30);
+  --color-status-failed-line: oklch(78% 0.110 28);
+
+  /* Status — cancelled */
+  --color-status-cancelled-fg:   oklch(58% 0.018 60);
+  --color-status-cancelled-bg:   oklch(92% 0.014 78);
+  --color-status-cancelled-line: oklch(82% 0.018 78);
+
+  /* Roles — Claude (implementer) = coral · Codex (reviewer) = slate-blue */
+  --color-role-claude-fg:   oklch(58% 0.150 38);
+  --color-role-claude-bg:   oklch(95% 0.038 50);
+  --color-role-claude-line: oklch(82% 0.080 45);
+
+  --color-role-codex-fg:   oklch(40% 0.060 240);
+  --color-role-codex-bg:   oklch(94% 0.020 240);
+  --color-role-codex-line: oklch(80% 0.035 240);
+
+  /* ---- fonts ----
+     Tailwind 4 reads --font-* to generate font-sans, font-mono. */
+  --font-sans: 'Inter', ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
+  --font-mono: ui-monospace, 'SF Mono', SFMono-Regular, Menlo, Consolas, 'Liberation Mono', monospace;
+
+  /* ---- radii ----
+     Tailwind 4 reads --radius-* to generate rounded-sm, rounded-md, rounded-lg. */
+  --radius-sm: 4px;
+  --radius-md: 6px;
+  --radius-lg: 10px;
+}
+
+/* =====================================================================
+   Body / global resets
+   Tailwind preflight handles box-sizing, button reset, etc.
+   We re-state body cosmetics (bg, color, type) and a few project-specific
+   tweaks (full-height shell, ::selection, pre margin reset).
+   ===================================================================== */
+
+html, body, #root {
+  height: 100%;
+}
+
+body {
+  margin: 0;
+  background: var(--color-bg);
+  color: var(--color-text);
+  font-family: var(--font-sans);
+  font-size: 14px;
+  line-height: 1.5;
+  -webkit-font-smoothing: antialiased;
+  text-rendering: optimizeLegibility;
+}
+
+pre {
+  margin: 0;
+}
+
+::selection {
+  background: var(--color-status-running-bg);
+}
+
+/* =====================================================================
+   Component classes — ported from styles.css.
+   Plain CSS (no @apply) so they don't depend on Tailwind utility ordering.
+   ===================================================================== */
+
+/* ---- top bar ---- */
+.app-shell {
+  display: grid;
+  grid-template-rows: auto 1fr;
+  height: 100vh;
+  min-height: 0;
+}
+.topbar {
+  display: flex;
+  align-items: center;
+  gap: 24px;
+  padding: 12px 24px;
+  border-bottom: 1px solid var(--color-line);
+  background: var(--color-bg);
+}
+.brand {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  font-weight: 600;
+  letter-spacing: -0.01em;
+  font-size: 15px;
+}
+.brand-mark {
+  width: 22px;
+  height: 22px;
+  border-radius: 6px;
+  background: linear-gradient(135deg, var(--color-role-claude-fg), var(--color-role-codex-fg));
+  display: grid;
+  place-items: center;
+  color: var(--color-bg);
+  font-weight: 800;
+  font-size: 12px;
+  font-family: var(--font-mono);
+}
+.brand-host {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  color: var(--color-text-mute);
+  padding: 2px 6px;
+  border: 1px solid var(--color-line);
+  border-radius: 4px;
+}
+.summary {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  margin-left: auto;
+}
+.summary-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 10px;
+  border-radius: 999px;
+  font-size: 12px;
+  color: var(--color-text-soft);
+  border: 1px solid transparent;
+}
+.summary-chip[data-tone="running"]   { color: var(--color-status-running-fg); }
+.summary-chip[data-tone="done"]      { color: var(--color-status-done-fg); }
+.summary-chip[data-tone="attention"] { color: var(--color-status-attention-fg); }
+.summary-chip[data-tone="failed"]    { color: var(--color-status-failed-fg); }
+.summary-chip-num {
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+  font-weight: 600;
+  color: var(--color-text);
+}
+
+/* ---- main grid ---- */
+.workspace {
+  display: grid;
+  grid-template-columns: 340px 1fr;
+  min-height: 0;
+}
+.tasklist-col {
+  display: grid;
+  grid-template-rows: auto auto 1fr;
+  min-height: 0;
+  border-right: 1px solid var(--color-line);
+}
+.detail-col {
+  min-height: 0;
+  overflow: auto;
+}
+
+/* ---- form (collapsed + expanded) ---- */
+.form-region {
+  padding: 12px 12px 0 12px;
+}
+
+.new-task-trigger {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  width: 100%;
+  padding: 10px 12px;
+  border: 1px dashed var(--color-line);
+  border-radius: var(--radius-md);
+  color: var(--color-text-soft);
+  font-size: 13px;
+  background: transparent;
+  cursor: pointer;
+  transition: background 120ms ease, border-color 120ms ease, color 120ms ease;
+}
+.new-task-trigger:hover {
+  background: var(--color-surface-1);
+  border-color: var(--color-line-strong);
+  color: var(--color-text);
+}
+.new-task-trigger .plus {
+  width: 18px;
+  height: 18px;
+  border-radius: 4px;
+  background: var(--color-surface-2);
+  display: grid;
+  place-items: center;
+  font-weight: 600;
+  line-height: 1;
+}
+.new-task-trigger .kbd {
+  margin-left: auto;
+  font-family: var(--font-mono);
+  font-size: 11px;
+  color: var(--color-text-mute);
+  border: 1px solid var(--color-line);
+  border-radius: 4px;
+  padding: 1px 5px;
+}
+
+.form-card {
+  border: 1px solid var(--color-line);
+  background: var(--color-surface-1);
+  border-radius: var(--radius-lg);
+  padding: 16px;
+  display: grid;
+  gap: 12px;
+}
+.form-card-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  margin-bottom: 4px;
+}
+.form-card-head h3 {
+  margin: 0;
+  font-size: 14px;
+  font-weight: 600;
+}
+.form-row {
+  display: grid;
+  gap: 6px;
+}
+.form-row > label {
+  font-size: 11px;
+  color: var(--color-text-mute);
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+  font-weight: 600;
+}
+.form-prompt-label {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+}
+.form-prompt-label small {
+  font-size: 11px;
+  color: var(--color-text-faint);
+  text-transform: none;
+  letter-spacing: 0;
+}
+.form-input,
+.form-textarea {
+  width: 100%;
+  background: var(--color-bg);
+  border: 1px solid var(--color-line);
+  border-radius: var(--radius-md);
+  padding: 8px 10px;
+  color: var(--color-text);
+  font-family: var(--font-sans);
+  outline: none;
+  transition: border-color 120ms ease, box-shadow 120ms ease;
+}
+.form-input:focus,
+.form-textarea:focus {
+  border-color: var(--color-status-running-line);
+  box-shadow: 0 0 0 3px var(--color-status-running-bg);
+}
+.form-textarea {
+  font-family: var(--font-mono);
+  font-size: 13px;
+  resize: vertical;
+  min-height: 96px;
+}
+.form-prompt-input {
+  font-size: 14px;
+}
+.form-emphasis {
+  border-color: var(--color-line-strong);
+}
+.form-row-inline {
+  display: grid;
+  grid-template-columns: 1fr auto auto;
+  gap: 8px;
+}
+.form-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-top: 4px;
+}
+
+.btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 14px;
+  border-radius: var(--radius-md);
+  border: 1px solid transparent;
+  font-weight: 500;
+  font-size: 13px;
+  font-family: inherit;
+  background: none;
+  color: inherit;
+  cursor: pointer;
+  transition: background 120ms ease, border-color 120ms ease, color 120ms ease;
+}
+.btn-primary {
+  background: var(--color-text);
+  color: var(--color-bg);
+}
+.btn-primary:hover {
+  /* Subtle hover: lighten the dark fill toward --color-text-soft (still has
+     plenty of contrast against --color-bg). Earlier version used
+     oklch(100% 0 0) which dropped the bg to pure white — text and bg
+     became the same near-white and the label vanished. */
+  background: var(--color-text-soft);
+}
+.btn-ghost {
+  background: transparent;
+  color: var(--color-text-soft);
+  border-color: var(--color-line);
+}
+.btn-ghost:hover {
+  background: var(--color-surface-1);
+  color: var(--color-text);
+}
+.btn-icon {
+  width: 28px;
+  height: 28px;
+  padding: 0;
+  border-radius: 6px;
+  display: grid;
+  place-items: center;
+  color: var(--color-text-soft);
+  background: none;
+  border: 1px solid transparent;
+  cursor: pointer;
+  font-family: inherit;
+}
+.btn-icon:hover {
+  background: var(--color-surface-2);
+  color: var(--color-text);
+}
+.kbd-hint {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  color: var(--color-text-mute);
+  margin-left: auto;
+}
+
+/* ---- task list ---- */
+.tasklist-header {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  padding: 14px 16px 8px 16px;
+}
+.tasklist-header h2 {
+  margin: 0;
+  font-size: 11px;
+  color: var(--color-text-mute);
+  text-transform: uppercase;
+  letter-spacing: 0.08em;
+  font-weight: 600;
+}
+.tasklist-header span {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  color: var(--color-text-faint);
+}
+.tasklist {
+  overflow: auto;
+  padding: 0 8px 16px 8px;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.task-row {
+  display: grid;
+  grid-template-columns: 16px 1fr;
+  gap: 10px;
+  align-items: start;
+  padding: 10px 12px 10px 8px;
+  border-radius: var(--radius-md);
+  cursor: pointer;
+  position: relative;
+  border: 1px solid transparent;
+  transition: background 100ms ease, border-color 100ms ease;
+}
+.task-row:hover {
+  background: var(--color-surface-1);
+}
+.task-row[data-selected="true"] {
+  background: var(--color-surface-2);
+  border-color: var(--color-line-strong);
+}
+.task-row[data-selected="true"]::before {
+  content: "";
+  position: absolute;
+  left: -1px;
+  top: 10px;
+  bottom: 10px;
+  width: 2px;
+  border-radius: 2px;
+  background: var(--color-text);
+}
+.task-row-icon {
+  padding-top: 4px;
+}
+.task-row-body {
+  min-width: 0;
+}
+.task-row-title {
+  font-size: 13px;
+  font-weight: 500;
+  color: var(--color-text);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.task-row-meta {
+  margin-top: 4px;
+  font-size: 11px;
+  color: var(--color-text-mute);
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-family: var(--font-mono);
+}
+.task-row-progress {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+.task-row-progress-track {
+  width: 36px;
+  height: 3px;
+  border-radius: 2px;
+  background: var(--color-surface-3);
+  position: relative;
+  overflow: hidden;
+}
+.task-row-progress-fill {
+  position: absolute;
+  left: 0;
+  top: 0;
+  bottom: 0;
+  background: currentColor;
+  opacity: 0.7;
+}
+.task-row[data-status="running"]         .task-row-progress { color: var(--color-status-running-fg); }
+.task-row[data-status="done"]            .task-row-progress { color: var(--color-status-done-fg); }
+.task-row[data-status="needs_attention"] .task-row-progress { color: var(--color-status-attention-fg); }
+.task-row[data-status="failed"]          .task-row-progress { color: var(--color-status-failed-fg); }
+
+/* ---- status icon (shape + color) ---- */
+.status-icon {
+  width: 14px;
+  height: 14px;
+  border-radius: 50%;
+  display: inline-grid;
+  place-items: center;
+  flex-shrink: 0;
+  position: relative;
+}
+.status-icon[data-status="pending"] {
+  border: 1.5px solid var(--color-status-pending-line);
+  background: transparent;
+}
+.status-icon[data-status="running"] {
+  border: 1.5px solid var(--color-status-running-line);
+  background: var(--color-status-running-fg);
+  box-shadow: 0 0 0 0 var(--color-status-running-bg);
+  /* Custom keyframe name to avoid Tailwind 4's built-in `pulse` animation
+     (which animates opacity only). The original name collided with
+     animate-pulse and the running icon ended up using Tailwind's version
+     instead of this ring expansion. */
+  animation: statusIconPulse 1.6s ease-out infinite;
+}
+@keyframes statusIconPulse {
+  0%   { box-shadow: 0 0 0 0    var(--color-status-running-fg); opacity: 1; }
+  60%  { box-shadow: 0 0 0 8px  oklch(50% 0.130 235 / 0); opacity: 0.85; }
+  100% { box-shadow: 0 0 0 8px  oklch(50% 0.130 235 / 0); opacity: 1; }
+}
+.status-icon[data-status="done"] {
+  background: var(--color-status-done-fg);
+  border: 1.5px solid var(--color-status-done-fg);
+  color: var(--color-bg);
+}
+.status-icon[data-status="done"]::after {
+  content: "";
+  width: 6px;
+  height: 3px;
+  border: solid var(--color-bg);
+  border-width: 0 0 1.5px 1.5px;
+  transform: rotate(-45deg) translate(0, -1px);
+}
+.status-icon[data-status="needs_attention"] {
+  width: 12px;
+  height: 12px;
+  border-radius: 2px;
+  background: var(--color-status-attention-fg);
+  border: none;
+  transform: rotate(45deg);
+  margin: 1px;
+}
+.status-icon[data-status="failed"] {
+  background: var(--color-status-failed-fg);
+  border: 1.5px solid var(--color-status-failed-fg);
+  color: var(--color-bg);
+  font-weight: 700;
+  font-size: 9px;
+  line-height: 1;
+}
+.status-icon[data-status="failed"]::after {
+  content: "×";
+  transform: translateY(-1px);
+  font-size: 13px;
+}
+.status-icon[data-status="cancelled"] {
+  border: 1.5px solid var(--color-status-cancelled-line);
+  background: transparent;
+  color: var(--color-status-cancelled-fg);
+}
+.status-icon[data-status="cancelled"]::after {
+  content: "";
+  position: absolute;
+  left: 1px;
+  right: 1px;
+  top: 50%;
+  height: 1.5px;
+  background: var(--color-status-cancelled-fg);
+  transform: rotate(-45deg);
+}
+
+/* ---- status pill ---- */
+.status-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 2px 8px 2px 6px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 500;
+  font-variant-numeric: tabular-nums;
+  border: 1px solid;
+}
+.status-pill[data-status="pending"] {
+  color: var(--color-status-pending-fg);
+  background: var(--color-status-pending-bg);
+  border-color: var(--color-status-pending-line);
+}
+.status-pill[data-status="running"] {
+  color: var(--color-status-running-fg);
+  background: var(--color-status-running-bg);
+  border-color: var(--color-status-running-line);
+}
+.status-pill[data-status="done"] {
+  color: var(--color-status-done-fg);
+  background: var(--color-status-done-bg);
+  border-color: var(--color-status-done-line);
+}
+.status-pill[data-status="needs_attention"] {
+  color: var(--color-status-attention-fg);
+  background: var(--color-status-attention-bg);
+  border-color: var(--color-status-attention-line);
+}
+.status-pill[data-status="failed"] {
+  color: var(--color-status-failed-fg);
+  background: var(--color-status-failed-bg);
+  border-color: var(--color-status-failed-line);
+}
+.status-pill[data-status="cancelled"] {
+  color: var(--color-status-cancelled-fg);
+  background: var(--color-status-cancelled-bg);
+  border-color: var(--color-status-cancelled-line);
+}
+
+/* ---- detail header ---- */
+.detail-empty {
+  height: 100%;
+  display: grid;
+  place-items: center;
+  color: var(--color-text-mute);
+  font-size: 13px;
+  padding: 48px;
+  text-align: center;
+}
+.detail-empty-card {
+  max-width: 380px;
+  display: grid;
+  gap: 12px;
+  justify-items: center;
+}
+.detail-empty-card .glyph {
+  width: 40px;
+  height: 40px;
+  border-radius: 10px;
+  background: var(--color-surface-1);
+  border: 1px solid var(--color-line);
+  display: grid;
+  place-items: center;
+  color: var(--color-text-soft);
+  font-family: var(--font-mono);
+  font-size: 18px;
+}
+.detail-empty-card .kbd-row {
+  display: inline-flex;
+  gap: 6px;
+  align-items: center;
+  font-family: var(--font-mono);
+  font-size: 11px;
+  color: var(--color-text-faint);
+}
+.detail-empty-card .kbd-row .kbd {
+  border: 1px solid var(--color-line);
+  border-radius: 4px;
+  padding: 1px 5px;
+  color: var(--color-text-mute);
+}
+
+.detail {
+  padding: 24px 32px 48px 32px;
+  max-width: 980px;
+}
+.detail-header {
+  display: grid;
+  grid-template-columns: 1fr auto;
+  gap: 16px 24px;
+  align-items: start;
+  padding-bottom: 16px;
+  border-bottom: 1px solid var(--color-line);
+}
+.detail-header h1 {
+  margin: 0;
+  font-size: 22px;
+  font-weight: 600;
+  letter-spacing: -0.01em;
+  text-wrap: pretty;
+}
+.detail-header-meta {
+  margin-top: 8px;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px 16px;
+  color: var(--color-text-mute);
+  font-size: 12px;
+}
+.detail-header-meta code {
+  font-family: var(--font-mono);
+  font-size: 12px;
+  color: var(--color-text-soft);
+  background: var(--color-surface-1);
+  border: 1px solid var(--color-line);
+  padding: 1px 6px;
+  border-radius: 4px;
+}
+.detail-header-actions {
+  display: flex;
+  gap: 6px;
+  align-items: center;
+}
+
+/* ---- progress strip ---- */
+.progress-strip {
+  margin-top: 18px;
+  display: grid;
+  gap: 10px;
+}
+.progress-strip-meta {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  font-size: 12px;
+  color: var(--color-text-mute);
+}
+.progress-strip-meta strong {
+  color: var(--color-text);
+  font-weight: 600;
+  font-family: var(--font-mono);
+}
+.progress-strip-cells {
+  display: grid;
+  grid-auto-flow: column;
+  grid-auto-columns: minmax(0, 1fr);
+  gap: 4px;
+  height: 6px;
+}
+.progress-strip-cell {
+  border-radius: 2px;
+  background: var(--color-surface-2);
+}
+.progress-strip-cell[data-status="done"]         { background: var(--color-status-done-fg); }
+.progress-strip-cell[data-status="issues_found"] { background: var(--color-status-attention-fg); opacity: 0.7; }
+.progress-strip-cell[data-status="failed"]       { background: var(--color-status-failed-fg); }
+.progress-strip-cell[data-status="running"] {
+  background: var(--color-status-running-fg);
+  animation: stripPulse 1.4s ease-in-out infinite;
+}
+@keyframes stripPulse {
+  0%, 100% { opacity: 0.6; }
+  50%      { opacity: 1; }
+}
+
+/* ---- error banner ---- */
+.error-banner {
+  margin-top: 16px;
+  background: var(--color-status-failed-bg);
+  border: 1px solid var(--color-status-failed-line);
+  border-radius: var(--radius-md);
+  padding: 12px 14px;
+  display: grid;
+  grid-template-columns: 16px 1fr;
+  gap: 10px;
+}
+.error-banner-title {
+  font-weight: 600;
+  color: var(--color-status-failed-fg);
+  margin-bottom: 4px;
+}
+.error-banner pre {
+  font-family: var(--font-mono);
+  font-size: 12px;
+  color: var(--color-text-soft);
+  white-space: pre-wrap;
+}
+
+/* ---- prompt block ---- */
+.prompt-block {
+  margin-top: 20px;
+  border: 1px solid var(--color-line);
+  border-radius: var(--radius-md);
+  background: var(--color-surface-1);
+  overflow: hidden;
+}
+.prompt-block summary {
+  list-style: none;
+  padding: 10px 14px;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  font-size: 12px;
+  color: var(--color-text-soft);
+  cursor: pointer;
+  user-select: none;
+}
+.prompt-block summary::-webkit-details-marker {
+  display: none;
+}
+.prompt-block summary .chev {
+  width: 12px;
+  height: 12px;
+  display: inline-block;
+  transition: transform 150ms ease;
+  color: var(--color-text-mute);
+}
+.prompt-block[open] summary .chev {
+  transform: rotate(90deg);
+}
+.prompt-block-body {
+  padding: 0 14px 14px 14px;
+  font-family: var(--font-mono);
+  font-size: 12px;
+  line-height: 1.6;
+  color: var(--color-text-soft);
+  white-space: pre-wrap;
+}
+
+/* ---- iterations ---- */
+.iterations {
+  margin-top: 28px;
+  display: grid;
+  gap: 16px;
+}
+.iterations-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+}
+.iterations-head h2 {
+  margin: 0;
+  font-size: 11px;
+  color: var(--color-text-mute);
+  text-transform: uppercase;
+  letter-spacing: 0.08em;
+  font-weight: 600;
+}
+.iter-empty {
+  border: 1px dashed var(--color-line);
+  border-radius: var(--radius-md);
+  padding: 24px;
+  text-align: center;
+  color: var(--color-text-mute);
+  font-size: 13px;
+}
+
+/* ---- iteration card ---- */
+.iter {
+  position: relative;
+  display: grid;
+  grid-template-columns: 24px 1fr;
+  gap: 0 14px;
+  padding-bottom: 4px;
+}
+.iter-rail {
+  display: grid;
+  grid-template-rows: auto 1fr;
+  align-items: start;
+  position: relative;
+}
+.iter-rail .num {
+  width: 24px;
+  height: 24px;
+  border-radius: 999px;
+  display: grid;
+  place-items: center;
+  background: var(--color-surface-2);
+  border: 1px solid var(--color-line);
+  font-family: var(--font-mono);
+  font-size: 11px;
+  color: var(--color-text-soft);
+  font-weight: 600;
+  z-index: 1;
+}
+.iter[data-status="running"] .iter-rail .num {
+  background: var(--color-status-running-bg);
+  border-color: var(--color-status-running-line);
+  color: var(--color-status-running-fg);
+}
+.iter[data-status="done"] .iter-rail .num {
+  background: var(--color-status-done-bg);
+  border-color: var(--color-status-done-line);
+  color: var(--color-status-done-fg);
+}
+.iter[data-status="issues_found"] .iter-rail .num {
+  background: var(--color-status-attention-bg);
+  border-color: var(--color-status-attention-line);
+  color: var(--color-status-attention-fg);
+}
+.iter[data-status="failed"] .iter-rail .num {
+  background: var(--color-status-failed-bg);
+  border-color: var(--color-status-failed-line);
+  color: var(--color-status-failed-fg);
+}
+.iter-rail .line {
+  width: 1px;
+  background: var(--color-line);
+  margin: 4px auto 0 auto;
+  min-height: 12px;
+}
+.iter:last-child .iter-rail .line {
+  display: none;
+}
+
+.iter-body {
+  display: grid;
+  gap: 10px;
+  padding-bottom: 16px;
+  min-width: 0;
+}
+.iter-body-head {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+.iter-body-head .label {
+  font-size: 13px;
+  font-weight: 500;
+}
+.iter-body-head .meta {
+  color: var(--color-text-mute);
+  font-size: 12px;
+  font-family: var(--font-mono);
+}
+
+.iter-pair {
+  display: grid;
+  gap: 8px;
+}
+
+/* ---- role card (Claude / Codex) ---- */
+.role {
+  border: 1px solid;
+  border-radius: var(--radius-md);
+  background: var(--color-surface-1);
+  overflow: hidden;
+  min-width: 0;
+}
+.role[data-role="claude"] { border-color: var(--color-role-claude-line); }
+.role[data-role="codex"]  { border-color: var(--color-role-codex-line); }
+.role-head {
+  display: grid;
+  grid-template-columns: 22px 1fr auto;
+  gap: 10px;
+  align-items: center;
+  padding: 8px 12px;
+  background: var(--color-surface-1);
+  border-bottom: 1px solid var(--color-line);
+}
+.role[data-role="claude"] .role-head {
+  background: var(--color-role-claude-bg);
+  border-bottom-color: var(--color-role-claude-line);
+}
+.role[data-role="codex"] .role-head {
+  background: var(--color-role-codex-bg);
+  border-bottom-color: var(--color-role-codex-line);
+}
+.role-badge {
+  width: 22px;
+  height: 22px;
+  border-radius: 5px;
+  display: grid;
+  place-items: center;
+  font-family: var(--font-mono);
+  font-size: 11px;
+  font-weight: 700;
+  color: var(--color-bg);
+}
+.role[data-role="claude"] .role-badge { background: var(--color-role-claude-fg); }
+.role[data-role="codex"]  .role-badge { background: var(--color-role-codex-fg); }
+.role-title {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  min-width: 0;
+}
+.role-title .name {
+  font-weight: 600;
+  font-size: 13px;
+}
+.role[data-role="claude"] .role-title .name { color: var(--color-role-claude-fg); }
+.role[data-role="codex"]  .role-title .name { color: var(--color-role-codex-fg); }
+.role-title .verb {
+  font-size: 12px;
+  color: var(--color-text-mute);
+}
+.role-meta {
+  font-size: 11px;
+  color: var(--color-text-mute);
+  font-family: var(--font-mono);
+}
+.role-body {
+  padding: 12px 14px;
+  font-family: var(--font-mono);
+  font-size: 12px;
+  line-height: 1.6;
+  color: var(--color-text-soft);
+  white-space: pre-wrap;
+  max-height: 320px;
+  overflow: auto;
+}
+.role-body.is-collapsed {
+  max-height: 88px;
+  -webkit-mask-image: linear-gradient(to bottom, black 60%, transparent);
+  mask-image: linear-gradient(to bottom, black 60%, transparent);
+}
+.role-foot {
+  border-top: 1px solid var(--color-line);
+  padding: 6px 12px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-size: 11px;
+  color: var(--color-text-mute);
+  background: var(--color-surface-1);
+}
+.role-foot button {
+  font-size: 11px;
+  color: var(--color-text-soft);
+  padding: 2px 8px;
+  border-radius: 4px;
+  background: none;
+  border: none;
+  font-family: inherit;
+  cursor: pointer;
+}
+.role-foot button:hover {
+  background: var(--color-surface-2);
+  color: var(--color-text);
+}
+
+/* ---- running shimmer for in-flight role bodies ---- */
+.shimmer {
+  height: 64px;
+  border-radius: 4px;
+  background: linear-gradient(
+    90deg,
+    var(--color-surface-2) 0%,
+    var(--color-surface-3) 50%,
+    var(--color-surface-2) 100%
+  );
+  background-size: 200% 100%;
+  animation: shimmer 1.4s linear infinite;
+}
+@keyframes shimmer {
+  0%   { background-position: 200% 0; }
+  100% { background-position: -200% 0; }
+}
+
+/* ---- side-by-side iteration variant ---- */
+.iter-pair[data-layout="split"] {
+  grid-template-columns: 1fr 1fr;
+}
+@media (max-width: 1180px) {
+  .iter-pair[data-layout="split"] {
+    grid-template-columns: 1fr;
+  }
+}
+
+/* ---- modal ---- */
+.modal-backdrop {
+  position: fixed;
+  inset: 0;
+  background: oklch(24% 0.020 60 / 0.35);
+  backdrop-filter: blur(2px);
+  display: grid;
+  place-items: center;
+  z-index: 50;
+}
+.modal {
+  width: min(640px, calc(100vw - 32px));
+  background: var(--color-surface-1);
+  border: 1px solid var(--color-line-strong);
+  border-radius: var(--radius-lg);
+  box-shadow: 0 24px 60px oklch(24% 0.020 60 / 0.18);
+  display: grid;
+  grid-template-rows: auto auto 1fr auto;
+  max-height: min(560px, calc(100vh - 64px));
+  min-height: 0;
+}
+.modal-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 12px 14px;
+  border-bottom: 1px solid var(--color-line);
+}
+.modal-head h3 {
+  margin: 0;
+  font-size: 14px;
+  font-weight: 600;
+}
+.crumbs {
+  padding: 10px 14px;
+  border-bottom: 1px solid var(--color-line);
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  flex-wrap: wrap;
+  font-family: var(--font-mono);
+  font-size: 12px;
+}
+.crumb {
+  color: var(--color-text-soft);
+  padding: 3px 6px;
+  border-radius: 4px;
+  background: none;
+  border: none;
+  font-family: inherit;
+  font-size: inherit;
+  cursor: pointer;
+}
+.crumb:hover {
+  background: var(--color-surface-2);
+  color: var(--color-text);
+}
+.crumb[data-current="true"] {
+  color: var(--color-text);
+  font-weight: 600;
+}
+.crumb-sep {
+  color: var(--color-text-faint);
+}
+.modal-body {
+  overflow: auto;
+  padding: 6px 8px;
+  min-height: 240px;
+}
+.modal-row {
+  display: grid;
+  grid-template-columns: 18px 1fr auto;
+  gap: 10px;
+  align-items: center;
+  padding: 7px 10px;
+  border-radius: var(--radius-sm);
+  cursor: pointer;
+}
+.modal-row:hover {
+  background: var(--color-surface-2);
+}
+.modal-row .icon {
+  color: var(--color-text-mute);
+  font-family: var(--font-mono);
+  font-size: 13px;
+}
+.modal-row[data-dir="true"] .icon {
+  color: var(--color-role-claude-fg);
+}
+.modal-row .name {
+  font-family: var(--font-mono);
+  font-size: 13px;
+}
+.modal-row .arrow {
+  color: var(--color-text-faint);
+  font-family: var(--font-mono);
+}
+.modal-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 12px 14px;
+  border-top: 1px solid var(--color-line);
+}
+.modal-foot .selected-path {
+  font-family: var(--font-mono);
+  font-size: 12px;
+  color: var(--color-text-soft);
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.modal-foot-actions {
+  display: flex;
+  gap: 8px;
+}
+
+/* ---- visually-hidden helper ---- */
+.sr {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  margin: -1px;
+  overflow: hidden;
+  clip: rect(0, 0, 0, 0);
+  border: 0;
+}
