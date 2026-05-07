@@ -1,5 +1,5 @@
 import { describe, it, expect, beforeEach, afterEach } from 'vitest'
-import { mkdtempSync, rmSync, existsSync, writeFileSync, readFileSync } from 'node:fs'
+import { mkdtempSync, rmSync, existsSync, writeFileSync, readFileSync, unlinkSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { acquireDbLock } from '../../src/db/lock.js'
@@ -30,23 +30,22 @@ describe('acquireDbLock', () => {
     }
   })
 
-  it('treats a self-PID-only lock as bogus and reclaims it (cannot lock against ourselves)', () => {
-    // The helper's self-PID guard means a lock file containing our own PID is
-    // treated as bogus rather than as "held by us". This is intentional: a stuck
-    // self-lock from a crashed previous run with the same PID (PID reuse) shouldn't
-    // strand us. The "actually held" path is covered by the foreign-PID test below.
+  it('refuses a self-PID lock that we did not write (PID reuse from prior crash)', () => {
+    // If a previous process with this same numeric PID crashed without releasing,
+    // and the OS has reused our PID for the current process, the lock file
+    // contains our own PID — but THIS process didn't write it (the activeLocks
+    // registry confirms). With the "refuse stale, no auto-reclaim" design, we
+    // report 'stale' rather than reclaiming.
     const dbPath = join(dir, 'loop.db')
     const lockPath = `${dbPath}-lock`
     writeFileSync(lockPath, String(process.pid))
     const result = acquireDbLock(dbPath)
-    expect(result.ok).toBe(true)
-    if (result.ok) {
-      // Re-claimed by us; the file should now record our PID (it always did, but
-      // post-claim release should clean it up).
-      expect(readFileSync(lockPath, 'utf8')).toBe(String(process.pid))
-      result.lock.release()
-      expect(existsSync(lockPath)).toBe(false)
+    expect(result.ok).toBe(false)
+    if (!result.ok) {
+      expect(result.reason).toBe('stale')
+      if (result.reason === 'stale') expect(result.staleByPid).toBe(process.pid)
     }
+    expect(existsSync(lockPath)).toBe(true)
   })
 
   it('refuses when the lock holds a foreign live PID', () => {
@@ -76,15 +75,18 @@ describe('acquireDbLock', () => {
     }
   })
 
-  it('reclaims a stale lock with a dead PID', () => {
+  it('refuses to auto-reclaim a stale lock (dead PID); user must remove manually', () => {
+    // Design choice: auto-reclaiming stale locks is racy under concurrent
+    // startup. Two earlier designs (unlink-then-link, rename-then-claim) both
+    // had race windows that codex review caught. Rather than ship a half-fix,
+    // we report 'stale' and ask the user to remove the lock file. SIGKILL or
+    // power loss is the only way to leave a stale lock, so the manual step
+    // is rare. See the long comment in src/db/lock.ts for full reasoning.
     const dbPath = join(dir, 'loop.db')
     const lockPath = `${dbPath}-lock`
-    // Find a PID guaranteed not to exist: spawn-and-wait gives us one.
     const { spawnSync } = require('node:child_process') as typeof import('node:child_process')
     const r = spawnSync('node', ['-e', 'process.exit(0)'])
-    expect(r.pid).toBeDefined()
     const deadPid = r.pid!
-    // Sanity-check the PID is actually dead.
     let dead = false
     try { process.kill(deadPid, 0) } catch (e: unknown) {
       if ((e as { code?: string }).code === 'ESRCH') dead = true
@@ -93,12 +95,16 @@ describe('acquireDbLock', () => {
 
     writeFileSync(lockPath, String(deadPid))
     const result = acquireDbLock(dbPath)
-    expect(result.ok).toBe(true)
-    if (result.ok) {
-      // The new lock should record OUR pid, not the dead one.
-      expect(readFileSync(lockPath, 'utf8')).toBe(String(process.pid))
-      result.lock.release()
+    expect(result.ok).toBe(false)
+    if (!result.ok) {
+      expect(result.reason).toBe('stale')
+      if (result.reason === 'stale') {
+        expect(result.staleByPid).toBe(deadPid)
+        expect(result.lockPath).toBe(lockPath)
+      }
     }
+    // Lock file is intentionally NOT removed — user must rm it.
+    expect(existsSync(lockPath)).toBe(true)
   })
 
   it('refuses on a corrupt (non-PID) lock file rather than reclaiming', () => {
@@ -216,47 +222,30 @@ describe('acquireDbLock', () => {
     if (third.ok) third.lock.release()
   })
 
-  it('exactly one of two concurrent acquires against a stale lock wins', () => {
-    // Regression: the previous design unlinked a dead-PID lock during probe,
-    // then linked a fresh one. Two processes racing on the same stale file
-    // both probed → both unlinked → both linked, and BOTH believed they
-    // owned the lock. Rename-based reclaim makes only one process succeed
-    // the eviction; the other sees the winner's fresh lock as 'held'.
-    //
-    // We can't easily simulate two real processes inside one vitest worker,
-    // but we CAN simulate the race shape by acquiring twice in sequence
-    // against a deliberately-staged stale lock. The first call should
-    // reclaim and acquire; the second should find the first's fresh lock
-    // and refuse with 'held' — proving the lock isn't accidentally clobbered.
+  it('a second acquire after manual cleanup of a stale lock succeeds', () => {
+    // End-to-end: stage a stale lock, get the documented refusal, simulate
+    // the user's manual `rm`, then verify the next acquire works cleanly.
+    // This is the documented recovery flow.
     const dbPath = join(dir, 'loop.db')
     const lockPath = `${dbPath}-lock`
 
-    // Stage a stale lock: a dead PID.
     const { spawnSync } = require('node:child_process') as typeof import('node:child_process')
     const r = spawnSync('node', ['-e', 'process.exit(0)'])
     const deadPid = r.pid!
     writeFileSync(lockPath, String(deadPid))
 
     const first = acquireDbLock(dbPath)
-    expect(first.ok).toBe(true)
+    expect(first.ok).toBe(false)
+    if (!first.ok) expect(first.reason).toBe('stale')
 
-    // A second acquire BEFORE the first releases must NOT succeed. Under the
-    // old probe-then-unlink design, a second probe would have seen a fresh
-    // (live, our-pid) lock and the self-PID-stale path would have unlinked
-    // and reclaimed it — defeating the lock. With pure-read probe + atomic
-    // reclaim, the second probe sees our own PID → 'stale' → reclaimStale
-    // tries rename (which would succeed since the lock exists), then the
-    // retry loop's tryAcquireAtomic relinks. This test pins that this
-    // specific bad clobber doesn't happen WITHIN a single process; the
-    // multi-process race is covered by the atomic-rename design itself.
-    //
-    // The strictest assertion we can make here is that the FIRST lock
-    // continues to exist (recording our PID) after a second attempt — i.e.
-    // the second attempt didn't silently destroy the first.
-    expect(existsSync(lockPath)).toBe(true)
-    expect(readFileSync(lockPath, 'utf8')).toBe(String(process.pid))
+    // Simulate manual cleanup.
+    unlinkSync(lockPath)
 
-    if (first.ok) first.lock.release()
-    expect(existsSync(lockPath)).toBe(false)
+    const second = acquireDbLock(dbPath)
+    expect(second.ok).toBe(true)
+    if (second.ok) {
+      expect(readFileSync(lockPath, 'utf8')).toBe(String(process.pid))
+      second.lock.release()
+    }
   })
 })

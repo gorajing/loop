@@ -49,12 +49,18 @@ serve({ fetch: app.fetch, hostname: '127.0.0.1', port: config.port }, (info) => 
     if (lockResult.reason === 'held' || lockResult.reason === 'permission_denied') {
       console.error(
         `Refusing to start: DB at ${config.dbPath} is locked by PID ${lockResult.heldByPid} ` +
-        `(${lockResult.reason}). If that process is gone, remove ${lockResult.lockPath} manually.`
+        `(${lockResult.reason}). Stop that process before starting another instance.`
+      )
+    } else if (lockResult.reason === 'stale') {
+      console.error(
+        `Refusing to start: lock file ${lockResult.lockPath} records PID ${lockResult.staleByPid}, ` +
+        `which is not running (the previous instance crashed without releasing the lock). ` +
+        `Remove the lock file manually to recover: rm ${shellQuote(lockResult.lockPath)}`
       )
     } else if (lockResult.reason === 'corrupt') {
       console.error(
         `Refusing to start: lock file ${lockResult.lockPath} has unreadable content. ` +
-        `If no other dashboard is running, remove the file manually after confirming it is safe.`
+        `Investigate before removing; if no other dashboard is running, remove the file.`
       )
     } else {
       console.error(`Refusing to start: failed to acquire DB lock:`, lockResult.cause)
@@ -64,6 +70,17 @@ serve({ fetch: app.fetch, hostname: '127.0.0.1', port: config.port }, (info) => 
   runStartupRecovery()
   console.log(`Loop dashboard listening at http://127.0.0.1:${info.port}`)
 })
+
+/**
+ * Shell-quote a string for safe inclusion in a copy-pasteable command line.
+ * Wraps in single quotes and escapes any embedded single quotes via the
+ * standard '"'"'-style sequence. Used in error messages that suggest a
+ * recovery command — without quoting, paths with spaces or shell
+ * metacharacters would produce broken instructions.
+ */
+function shellQuote(s: string): string {
+  return `'${s.replaceAll("'", `'\\''`)}'`
+}
 
 // --- Startup recovery ---
 // Tasks in 'running' state had their subprocess killed by the previous process death.

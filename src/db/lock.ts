@@ -1,5 +1,5 @@
 import {
-  unlinkSync, readFileSync, existsSync, linkSync, writeFileSync, renameSync,
+  unlinkSync, readFileSync, existsSync, linkSync, writeFileSync,
 } from 'node:fs'
 import { randomBytes } from 'node:crypto'
 import { dirname, basename, join } from 'node:path'
@@ -28,19 +28,25 @@ import { dirname, basename, join } from 'node:path'
  *   while process B sees EEXIST, reads the empty file, and might mistakenly
  *   treat it as stale. Atomic linkSync removes this window entirely.
  *
- * Stale-lock detection (after EEXIST):
- *   ESRCH on process.kill(pid, 0)    → dead, reclaimable.
- *   EPERM                            → alive but owned by a different user.
- *   no error, foreign PID            → live holder, refuse.
- *   no error, our own PID            → PID reuse from a previous crashed
- *                                      instance; treat as stale.
- *   bogus / unreadable content       → refuse (do NOT unlink — could be
- *                                      external corruption).
+ * Probe outcomes (after EEXIST):
+ *   ESRCH on process.kill(pid, 0)    → 'stale' (dead). Refuse — see below.
+ *   EPERM                            → 'permission_denied' (foreign user). Refuse.
+ *   no error, foreign PID            → 'held' (live). Refuse.
+ *   no error, our own PID, in        → 'held' (we own it). Refuse a 2nd acquire.
+ *     activeLocks
+ *   no error, our own PID, NOT in    → 'stale' (PID reuse from prior crash).
+ *     activeLocks                       Refuse — see below.
+ *   bogus / unreadable content       → 'corrupt'. Refuse.
+ *
+ * The acquire path NEVER mutates the file system on the failure side. The only
+ * mutation paths in this module are tryAcquireAtomic (link) and release()
+ * (unlink). This is what makes the design provably race-free in normal
+ * operation. See the "Why we refuse to auto-reclaim stale locks" block below.
  *
  * Cleanup:
  * - On clean shutdown (exit / SIGINT / SIGTERM), unlink the file.
  * - On unclean death (SIGKILL / power loss), the file remains; the next startup
- *   detects the dead PID via process.kill(pid, 0) and reclaims it.
+ *   reports 'stale' and the user removes the lock file manually.
  */
 
 export interface DbLock {
@@ -51,10 +57,9 @@ export type LockResult =
   | { ok: true; lock: DbLock }
   | { ok: false; reason: 'held'; heldByPid: number; lockPath: string }
   | { ok: false; reason: 'permission_denied'; heldByPid: number; lockPath: string }
+  | { ok: false; reason: 'stale'; staleByPid: number; lockPath: string }
   | { ok: false; reason: 'corrupt'; lockPath: string }
   | { ok: false; reason: 'unknown'; cause: unknown }
-
-const MAX_ATTEMPTS = 5
 
 /**
  * Process-local registry of lock paths we currently hold. The probe path uses
@@ -127,19 +132,25 @@ export function acquireDbLock(dbPath: string): LockResult {
     return { ok: false, reason: 'held', heldByPid: process.pid, lockPath: path }
   }
 
-  for (let attempt = 0; attempt < MAX_ATTEMPTS; attempt++) {
+  // We do NOT auto-reclaim stale locks (see the long comment below). Retries
+  // are bounded to handle ONLY the benign "vanished" race: the holder may
+  // release the lock between our linkSync EEXIST and our subsequent probe,
+  // making the lock file disappear mid-classification. A single retry is
+  // sufficient — if the second probe still says vanished, something is
+  // genuinely abnormal and refusing is safer than looping.
+  for (let attempt = 0; attempt < 2; attempt++) {
+    let won = false
     try {
-      if (tryAcquireAtomic(path)) {
-        return { ok: true, lock: makeDbLock(path) }
-      }
+      won = tryAcquireAtomic(path)
     } catch (e) {
       return { ok: false, reason: 'unknown', cause: e }
     }
+    if (won) {
+      return { ok: true, lock: makeDbLock(path) }
+    }
 
-    // Held by someone — probe to decide whether it's live or reclaimable.
-    // probeStaleLock is pure-read; it does NOT mutate the file system. All
-    // mutations on the stale-reclaim path happen in reclaimStale below.
     const probe = probeStaleLock(path)
+    if (probe.kind === 'vanished') continue // file disappeared mid-probe; retry the claim
     if (probe.kind === 'held') {
       return { ok: false, reason: 'held', heldByPid: probe.pid, lockPath: path }
     }
@@ -147,63 +158,66 @@ export function acquireDbLock(dbPath: string): LockResult {
       return { ok: false, reason: 'permission_denied', heldByPid: probe.pid, lockPath: path }
     }
     if (probe.kind === 'unreadable') {
-      // 'unreadable': file exists with bogus content. With the atomic-link path
-      // above, this should never come from our codebase. Refuse rather than
-      // reclaim — unlinking here would re-introduce exactly the race that the
-      // atomic-link design is meant to prevent.
       return { ok: false, reason: 'corrupt', lockPath: path }
     }
-    // 'stale': dead PID (or our own PID via reuse). Try to atomically evict
-    // via rename. If we lose the rename race against another reclaiming
-    // process, that's fine — the loop retries the atomic claim and the
-    // winner's lock will appear as 'held' on the next probe.
-    reclaimStale(path)
-    // Retry the atomic claim regardless of who won the rename. If we won, the
-    // path is empty and tryAcquireAtomic will succeed. If we lost, another
-    // process likely has the lock now and we'll see 'held' on the next probe.
+    // 'stale': dead PID, or our own PID via reuse without an active registry
+    // entry. We deliberately do NOT auto-reclaim.
+    return { ok: false, reason: 'stale', staleByPid: probe.pid, lockPath: path }
   }
-  return { ok: false, reason: 'unknown', cause: new Error('Failed to acquire DB lock after retries') }
+  // Two consecutive "vanished" probes — give up rather than spinning.
+  return { ok: false, reason: 'unknown', cause: new Error('Lock file kept vanishing during probe; aborting') }
 }
 
 /**
- * Atomically evict a stale lock file. Uses rename(2): exactly one of any number
- * of racing processes can successfully rename a given source path. The loser
- * gets ENOENT (the file was already moved by the winner) — that's a benign
- * outcome, the loser just retries the main acquire loop and either claims the
- * now-empty path or sees the winner's fresh lock.
+ * Why we refuse to auto-reclaim stale locks
+ * ------------------------------------------
  *
- * This replaces an earlier design that called unlinkSync(path) inside the
- * probe. That had a race: two processes both reading the dead PID would each
- * unlink and each then linkSync, and both succeeded (the second unlink found
- * the first's freshly-claimed lock and removed it). Rename does not have this
- * pathology because a successful rename consumes the source — a second rename
- * targeting the same source name fails with ENOENT.
+ * Auto-reclaim seems convenient: if the previous process died via SIGKILL or
+ * power loss, the lock file remains with a now-dead PID. The natural urge is
+ * to detect that and reclaim. We tried two designs and codex review broke
+ * both:
+ *
+ *   1. unlink-then-link: two racing processes both unlink and both link →
+ *      both think they own the lock.
+ *
+ *   2. rename-then-claim: similar — two racers can both rename (one moves the
+ *      stale file, then the second moves the FIRST's freshly-claimed lock)
+ *      → both think they own the lock.
+ *
+ * The fundamental issue is that POSIX without `flock(2)` (or a compare-and-
+ * swap on file content) does not give us a primitive to atomically evict-
+ * and-replace a file conditional on its current content. Every "verify
+ * then act" pattern has a TOCTOU window.
+ *
+ * Rather than ship a complicated half-fix, we refuse to start when a stale
+ * lock is detected and ask the user to remove it manually. Tradeoffs:
+ *
+ *   PROS:
+ *   - Provably race-free in normal operation (the only mutation paths are the
+ *     atomic-link claim and the holder's own release).
+ *   - Loud failure mode is preferable to silent double-ownership.
+ *   - One extra `rm loop.db-lock` is a small cost in the rare crash path.
+ *
+ *   CONS:
+ *   - SIGKILL or power loss leaves a stale lock that requires manual cleanup.
+ *
+ * For v1 (a local dev tool) the cost is acceptable. If we ever ship a
+ * multi-tenant or production variant, the right answer is `flock(2)` via a
+ * native binding or a different lock primitive entirely (e.g., a SQLite
+ * advisory lock held inside an exclusive transaction).
  */
-function reclaimStale(lockPath: string): void {
-  const evictedPath = `${lockPath}.evicted-${process.pid}-${randomBytes(4).toString('hex')}`
-  try {
-    renameSync(lockPath, evictedPath)
-  } catch (e: unknown) {
-    const code = (e as { code?: string }).code
-    if (code === 'ENOENT') return // another process already evicted; no-op
-    // Other rename failures (EACCES, etc.) — ignore; the next loop iteration
-    // will see the file as held and refuse, which is the safe fallback.
-    return
-  }
-  // We successfully evicted; remove the renamed file.
-  try { unlinkSync(evictedPath) } catch { /* best-effort */ }
-}
 
 type ProbeResult =
-  | { kind: 'stale' }
+  | { kind: 'vanished' }                  // file vanished between linkSync EEXIST and our read
+  | { kind: 'stale'; pid: number }        // PID is dead, OR our PID without an activeLocks entry
   | { kind: 'held'; pid: number }
   | { kind: 'permission_denied'; pid: number }
   | { kind: 'unreadable' }
 
 /**
- * Pure-read probe of a held lock. Does NOT mutate the filesystem — all stale
- * reclamation goes through reclaimStale, which uses atomic rename. Splitting
- * read from write is what makes the design race-safe under concurrent startup.
+ * Pure-read probe of a held lock. Does NOT mutate the filesystem. All stale
+ * locks are reported, never reclaimed — the user removes them manually. See
+ * the "Why we refuse to auto-reclaim stale locks" block above.
  */
 function probeStaleLock(path: string): ProbeResult {
   let raw: string
@@ -211,12 +225,11 @@ function probeStaleLock(path: string): ProbeResult {
     raw = readFileSync(path, 'utf8').trim()
   } catch (e: unknown) {
     // ENOENT here is a benign handoff race: between linkSync returning EEXIST
-    // and us reading, the holder released the lock (or another reclaimer
-    // renamed it). The file is gone — treat as stale so the caller retries
-    // tryAcquireAtomic, which will likely succeed against the now-empty path.
+    // and us reading, the holder released the lock. The file is gone — the
+    // caller should retry the atomic claim, which will likely succeed.
     // Any other read error (EACCES, EIO, etc.) is genuinely unreadable.
     const code = (e as { code?: string }).code
-    if (code === 'ENOENT') return { kind: 'stale' }
+    if (code === 'ENOENT') return { kind: 'vanished' }
     return { kind: 'unreadable' }
   }
   // Strict digit check: parseInt would accept '123abc' → 123 and pass through
@@ -231,22 +244,22 @@ function probeStaleLock(path: string): ProbeResult {
   }
   if (pid === process.pid) {
     // Our own PID. activeLocks distinguishes our currently-held lock (NOT
-    // stale, must not be reclaimed) from the rare PID-reuse case (a previous
-    // process with the same numeric PID died before cleanup; we are a fresh
-    // process that didn't write this file). The acquireDbLock guard above
-    // already short-circuits before reaching probe in the "held by us"
-    // case, but we re-check here for defensive cleanliness.
+    // stale, must not be reported as stale) from the rare PID-reuse case (a
+    // previous process with the same numeric PID died before cleanup; we are
+    // a fresh process that didn't write this file). The acquireDbLock guard
+    // already short-circuits before reaching probe in the "held by us" case,
+    // but we re-check here for defensive cleanliness.
     if (activeLocks.has(path)) {
       return { kind: 'held', pid }
     }
-    return { kind: 'stale' }
+    return { kind: 'stale', pid }
   }
   try {
     process.kill(pid, 0)
     return { kind: 'held', pid }
   } catch (e: unknown) {
     const code = (e as { code?: string }).code
-    if (code === 'ESRCH') return { kind: 'stale' }
+    if (code === 'ESRCH') return { kind: 'stale', pid }
     if (code === 'EPERM') return { kind: 'permission_denied', pid }
     return { kind: 'unreadable' }
   }
