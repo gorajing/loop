@@ -52,8 +52,8 @@ export function eventsRoutes(deps: { queries: Queries; bus: Bus }) {
         }
       })
 
-      // Abort handling for the entire SSE lifetime: register a synchronous resolve
-      // promise BEFORE replay starts. We race TWO disconnect signals:
+      // Abort handling for the entire SSE lifetime: track a SHARED isAborted flag
+      // that flips for either disconnect source. We race TWO signals:
       //
       //   (a) c.req.raw.signal — fires when the request itself is aborted
       //       (e.g. AbortController.abort() on the client, browser navigates away).
@@ -63,23 +63,28 @@ export function eventsRoutes(deps: { queries: Queries; bus: Bus }) {
       //       runtimes route disconnects through this path rather than the
       //       request signal).
       //
-      // We need both. Earlier code only listened to the request signal, so any
-      // path that dropped only the response body left the bus subscriber leaked
-      // — finally{unsub()} never ran and future events wrote to a dead stream.
+      // Earlier code raced both into a Promise<void> but the replay loops checked
+      // `signal.aborted` directly, which only flipped for path (a). A body.cancel()
+      // (path b) left `signal.aborted` false, so replay would run to completion on
+      // a dead stream before the handler unblocked. The shared flag fixes that.
       const signal = c.req.raw.signal
+      let isAborted = signal.aborted
       const aborted = new Promise<void>((resolve) => {
-        if (signal.aborted) return resolve()
-        signal.addEventListener('abort', () => resolve(), { once: true })
-        // stream.onAbort is the Hono-side hook for response-body cancellation.
-        // Some streamSSE implementations forward request aborts here too; either
-        // way we resolve once and the promise settles via whichever fires first.
-        stream.onAbort(() => resolve())
+        const onAbort = () => {
+          if (!isAborted) {
+            isAborted = true
+            resolve()
+          }
+        }
+        if (isAborted) return resolve()
+        signal.addEventListener('abort', onAbort, { once: true })
+        stream.onAbort(onAbort)
       })
 
       try {
         const past = deps.queries.listEvents(id)
         for (const e of past) {
-          if (signal.aborted) break // skip remaining writes if client gave up
+          if (isAborted) break // skip remaining writes if client gave up via either path
           maxReplayedId = Math.max(maxReplayedId, e.id)
           await stream.writeSSE({
             event: e.kind,
@@ -89,7 +94,7 @@ export function eventsRoutes(deps: { queries: Queries; bus: Bus }) {
 
         inReplay = false
         for (const e of buffered) {
-          if (signal.aborted) break
+          if (isAborted) break
           if (e.id > maxReplayedId) {
             await stream.writeSSE({
               event: e.kind,

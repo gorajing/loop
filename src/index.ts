@@ -2,6 +2,7 @@ import { serve } from '@hono/node-server'
 import { mkdirSync } from 'node:fs'
 import { db } from './db/client.js'
 import { makeQueries } from './db/queries.js'
+import { acquireDbLock } from './db/lock.js'
 import { createBus } from './events/bus.js'
 import { createApp } from './server/app.js'
 import { createQueue } from './worker/queue.js'
@@ -27,15 +28,39 @@ const app = createApp({
 // Bind to 127.0.0.1 explicitly. Default 0.0.0.0 would expose this unauthenticated
 // service on the LAN, which is unsafe given it can spawn arbitrary subprocesses.
 //
-// CRITICAL: startup recovery runs INSIDE the listen callback, NOT before serve().
-// The listen-port bind is our single-instance ownership token: if another dashboard
-// is already running against the same DB, our serve() will fail with EADDRINUSE
-// and the callback never fires — recovery is skipped, the running instance's task
-// state is left untouched. If we ran recovery before binding, a doomed second
-// process would still mark the live instance's 'running' task as failed and append
-// terminal events, corrupting the active task before bailing on EADDRINUSE.
+// Single-instance ownership is enforced by TWO complementary tokens:
+//
+//   1. The listen port. EADDRINUSE prevents two instances on the same port from
+//      both running the listen callback. Without this, a doomed second process
+//      would still corrupt the live instance's task state before bailing.
+//
+//   2. A per-DB lock file at <LOOP_DB_PATH>-lock. PORT is configurable via env,
+//      so two instances against the same DB on different ports BOTH bind their
+//      ports successfully — the port alone is not a reliable DB ownership token.
+//      The lock file makes the DB the source of truth: only one process at a
+//      time may run startup recovery (or operate at all) against a given DB.
+//
+// We acquire the DB lock INSIDE the listen callback (after the port bind succeeds)
+// so a port-bind failure short-circuits before we touch the lock at all, and a
+// lock-acquisition failure short-circuits before we touch any task state.
 serve({ fetch: app.fetch, hostname: '127.0.0.1', port: config.port }, (info) => {
-  // We now own the port — safe to mutate DB state on behalf of the previous instance.
+  const lockResult = acquireDbLock(config.dbPath)
+  if (!lockResult.ok) {
+    if (lockResult.reason === 'held' || lockResult.reason === 'permission_denied') {
+      console.error(
+        `Refusing to start: DB at ${config.dbPath} is locked by PID ${lockResult.heldByPid} ` +
+        `(${lockResult.reason}). If that process is gone, remove ${lockResult.lockPath} manually.`
+      )
+    } else if (lockResult.reason === 'corrupt') {
+      console.error(
+        `Refusing to start: lock file ${lockResult.lockPath} has unreadable content. ` +
+        `If no other dashboard is running, remove the file manually after confirming it is safe.`
+      )
+    } else {
+      console.error(`Refusing to start: failed to acquire DB lock:`, lockResult.cause)
+    }
+    process.exit(1)
+  }
   runStartupRecovery()
   console.log(`Loop dashboard listening at http://127.0.0.1:${info.port}`)
 })
