@@ -16,7 +16,7 @@ function setup(opts: { submitTaskOverride?: (id: string) => void } = {}) {
   const bus = createBus()
   const submitted: string[] = []
   const submitTask = opts.submitTaskOverride ?? ((id: string) => { submitted.push(id) })
-  const app = createApp({ queries, bus, submitTask, loopsDir: '/tmp/loops-test' })
+  const app = createApp({ queries, bus, submitTask, loopsDir: '/tmp/loops-test', browseRoots: [] })
   return { app, queries, submitted, bus } // bus exposed so SSE tests can publish live events
 }
 

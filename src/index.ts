@@ -1,5 +1,5 @@
 import { serve } from '@hono/node-server'
-import { mkdirSync } from 'node:fs'
+import { mkdirSync, realpathSync, statSync } from 'node:fs'
 import { db } from './db/client.js'
 import { makeQueries } from './db/queries.js'
 import { acquireDbLock } from './db/lock.js'
@@ -8,6 +8,7 @@ import { createApp } from './server/app.js'
 import { createQueue } from './worker/queue.js'
 import { runLoop } from './orchestrator/loop.js'
 import { config } from './config.js'
+import { computeDefaultBrowseRoots } from './projects/browse-roots.js'
 
 const queries = makeQueries(db)
 const bus = createBus()
@@ -21,8 +22,20 @@ const submitTask = (id: string): void => {
   queue.submit(() => runLoop(id, { queries, bus, loopsDir: config.loopsDir }))
 }
 
+// Resolve browse roots:
+//   - If LOOP_BROWSE_ROOTS was set, canonicalize each entry via realpath and
+//     drop any that don't resolve to an existing directory (a typo'd path
+//     would otherwise be silently dead config).
+//   - If unset, compute the defaults (~/Code, ~/Documents, /tmp, plus parent
+//     dirs of recent projects) which are already realpath'd internally.
+//   - Sort by length descending so the per-request prefix-match picks the most
+//     specific containing root first when roots overlap.
+const browseRoots: string[] = config.browseRoots.length > 0
+  ? canonicalizeBrowseRoots(config.browseRoots)
+  : computeDefaultBrowseRoots()
+
 const app = createApp({
-  queries, bus, loopsDir: config.loopsDir, submitTask,
+  queries, bus, loopsDir: config.loopsDir, submitTask, browseRoots,
 })
 
 // Bind to 127.0.0.1 explicitly. Default 0.0.0.0 would expose this unauthenticated
@@ -80,6 +93,39 @@ serve({ fetch: app.fetch, hostname: '127.0.0.1', port: config.port }, (info) => 
  */
 function shellQuote(s: string): string {
   return `'${s.replaceAll("'", `'\\''`)}'`
+}
+
+/**
+ * Apply realpath + isDirectory filter to user-provided browse roots from
+ * LOOP_BROWSE_ROOTS, dedupe, and sort by length descending. Roots that don't
+ * resolve to an existing directory are dropped with a console warning rather
+ * than crashing startup — operators frequently set this env var on multiple
+ * machines with subtle path differences and a noisy startup log is friendlier
+ * than a refuse-to-start.
+ */
+function canonicalizeBrowseRoots(roots: string[]): string[] {
+  const canonical = new Set<string>()
+  for (const root of roots) {
+    let real: string
+    try {
+      real = realpathSync.native(root)
+    } catch {
+      console.warn(`LOOP_BROWSE_ROOTS: dropping ${root} (not found)`)
+      continue
+    }
+    try {
+      const stat = statSync(real)
+      if (!stat.isDirectory()) {
+        console.warn(`LOOP_BROWSE_ROOTS: dropping ${root} (not a directory)`)
+        continue
+      }
+    } catch {
+      console.warn(`LOOP_BROWSE_ROOTS: dropping ${root} (stat failed)`)
+      continue
+    }
+    canonical.add(real)
+  }
+  return Array.from(canonical).sort((a, b) => b.length - a.length)
 }
 
 // --- Startup recovery ---

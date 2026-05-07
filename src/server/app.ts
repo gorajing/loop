@@ -4,6 +4,7 @@ import type { Bus } from '../events/bus.js'
 import { tasksRoutes } from './routes/tasks.js'
 import { eventsRoutes } from './routes/events.js'
 import { uiRoutes } from './routes/ui.js'
+import { browseRoutes } from './routes/browse.js'
 import { config } from '../config.js'
 
 export interface AppDeps {
@@ -12,6 +13,13 @@ export interface AppDeps {
   loopsDir: string
   // Throws QueueFullError synchronously if at capacity; never returns a rejected promise.
   submitTask: (id: string) => void
+  /**
+   * Canonical absolute paths the /api/browse route is allowed to list under.
+   * Empty array is allowed — the route returns a "no roots configured" message
+   * rather than 500. The caller (index.ts at startup) is responsible for
+   * realpath-canonicalizing roots before passing them in.
+   */
+  browseRoots: string[]
 }
 
 // CSRF guard + DNS-rebinding defense for state-changing methods.
@@ -67,6 +75,7 @@ export function createApp(deps: AppDeps): Hono {
     submitTask: deps.submitTask,
   }))
   app.route('/api/tasks', eventsRoutes({ queries: deps.queries, bus: deps.bus }))
+  app.route('/api/browse', browseRoutes({ browseRoots: deps.browseRoots }))
   app.get('/api/health', (c) => c.json({ ok: true }))
   app.route('/', uiRoutes({ queries: deps.queries }))
   return app
