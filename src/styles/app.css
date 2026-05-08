@@ -425,6 +425,15 @@ pre {
   flex-direction: column;
   gap: 2px;
 }
+.tasklist-empty {
+  /* Centered placeholder shown when the task list is empty. The design's JSX
+     uses inline styles; we extract them into a class to keep the partial
+     markup clean. */
+  padding: 24px 12px;
+  color: var(--color-text-mute);
+  font-size: 12px;
+  text-align: center;
+}
 .task-row {
   display: grid;
   grid-template-columns: 16px 1fr;
@@ -610,7 +619,12 @@ pre {
   background: var(--color-status-done-bg);
   border-color: var(--color-status-done-line);
 }
-.status-pill[data-status="needs_attention"] {
+.status-pill[data-status="needs_attention"],
+/* `issues_found` is the iteration-level analog of needs_attention (the codex
+   review enum uses `issues_found` while the task-level enum uses
+   `needs_attention`). Map both to the same attention colors so a flagged
+   iteration's pill renders correctly instead of falling back to default. */
+.status-pill[data-status="issues_found"] {
   color: var(--color-status-attention-fg);
   background: var(--color-status-attention-bg);
   border-color: var(--color-status-attention-line);
@@ -753,7 +767,11 @@ pre {
   50%      { opacity: 1; }
 }
 
-/* ---- error banner ---- */
+/* ---- message banner (failure / needs-review / cancelled) ---- */
+/* The element is named .error-banner historically but now carries a
+   data-tone for non-failed terminal outcomes (needs_attention, cancelled)
+   that also persist a message via task.errorMessage. The default tone is
+   failed; the data-tone selectors below override colors for the others. */
 .error-banner {
   margin-top: 16px;
   background: var(--color-status-failed-bg);
@@ -764,10 +782,31 @@ pre {
   grid-template-columns: 16px 1fr;
   gap: 10px;
 }
+.error-banner[data-tone="attention"] {
+  background: var(--color-status-attention-bg);
+  border-color: var(--color-status-attention-line);
+}
+.error-banner[data-tone="cancelled"] {
+  background: var(--color-status-cancelled-bg);
+  border-color: var(--color-status-cancelled-line);
+}
+.error-banner[data-tone="pending"] {
+  background: var(--color-status-pending-bg);
+  border-color: var(--color-status-pending-line);
+}
 .error-banner-title {
   font-weight: 600;
   color: var(--color-status-failed-fg);
   margin-bottom: 4px;
+}
+.error-banner[data-tone="attention"] .error-banner-title {
+  color: var(--color-status-attention-fg);
+}
+.error-banner[data-tone="cancelled"] .error-banner-title {
+  color: var(--color-status-cancelled-fg);
+}
+.error-banner[data-tone="pending"] .error-banner-title {
+  color: var(--color-status-pending-fg);
 }
 .error-banner pre {
   font-family: var(--font-mono);
@@ -1076,9 +1115,29 @@ pre {
   border-radius: var(--radius-lg);
   box-shadow: 0 24px 60px oklch(24% 0.020 60 / 0.18);
   display: grid;
-  grid-template-rows: auto auto 1fr auto;
+  /* Three rows: head (auto) · browse-panel (1fr — owns its own internal
+     crumbs+body grid; see #browse-panel below) · foot (auto). The original
+     prototype used four rows because it inlined head/crumbs/body/foot as
+     direct children, but in our HTMX architecture the crumbs+body live
+     inside the swapped #browse-panel partial. Putting that wrapper into
+     one 1fr grid row, and giving the wrapper its own auto/1fr inner grid,
+     keeps the body as the constrained scroll region. */
+  grid-template-rows: auto 1fr auto;
   max-height: min(560px, calc(100vh - 64px));
   min-height: 0;
+}
+/* The swapped browse partial's outer wrapper is itself a grid: crumbs row
+   (auto) above the modal-body row (1fr). Without min-height: 0 + overflow:
+   hidden here, .modal-body's overflow: auto can't actually constrain its
+   height — flex/grid children default min-height to content. */
+#browse-panel {
+  display: grid;
+  grid-template-rows: auto 1fr;
+  min-height: 0;
+  overflow: hidden;
+}
+#browse-panel > .browse-panel {
+  display: contents;
 }
 .modal-head {
   display: flex;
@@ -1136,6 +1195,16 @@ pre {
   padding: 7px 10px;
   border-radius: var(--radius-sm);
   cursor: pointer;
+  /* Button resets — directory rows are <button> elements (for keyboard
+     accessibility: tab order + Enter/Space activation). Without these,
+     the browser's default button background + border + font + text
+     alignment would clobber the design. */
+  width: 100%;
+  background: none;
+  border: none;
+  font: inherit;
+  color: inherit;
+  text-align: left;
 }
 .modal-row:hover {
   background: var(--color-surface-2);

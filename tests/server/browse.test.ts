@@ -238,4 +238,27 @@ describe('GET /api/browse', () => {
     const html2 = await res2.text()
     expect(html2).toContain(`data-current-path="${childAbsolute.replaceAll('&', '&amp;')}"`)
   })
+
+  it('emits a clickable / crumb when matchingRoot is the filesystem root', async () => {
+    // Regression: with LOOP_BROWSE_ROOTS=/, currentPath='/' had no path
+    // segments → empty breadcrumb → no visible "you're at root" indicator
+    // and no way back from descendants. Always emit a leading / crumb when
+    // the matching root is /.
+    const { app } = setup({ browseRoots: ['/'] })
+    // Listing / itself: the / crumb is the leaf (data-current="true"), rendered
+    // as a <span> NOT a <button> — non-actionable leaves shouldn't be focusable
+    // (a focusable-but-inert button is misleading + an accessibility bug).
+    const rootRes = await app.fetch(sameOriginGet(`/api/browse?path=${encodeURIComponent('/')}`))
+    expect(rootRes.status).toBe(200)
+    const rootHtml = await rootRes.text()
+    expect(rootHtml).toMatch(/<span[^>]+class="crumb"[^>]+data-current="true"[^>]*>\/<\/span>/)
+
+    // Listing a descendant under /: the / crumb is now clickable to navigate
+    // back, AND the descendant segment is the leaf.
+    const descRes = await app.fetch(sameOriginGet(`/api/browse?path=${encodeURIComponent(root)}`))
+    expect(descRes.status).toBe(200)
+    const descHtml = await descRes.text()
+    // / crumb is a clickable hx-get back to /.
+    expect(descHtml).toMatch(/<button[^>]+class="crumb"[^>]+hx-get="\/api\/browse\?path=%2F"[^>]*>\/<\/button>/)
+  })
 })

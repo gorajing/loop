@@ -13,6 +13,11 @@
 //   protection (Host-header check, CSRF guard) we added. Now: src/styles/app.css
 //   is compiled to public/app.css by the css:build script and served from /app.css
 //   by the dashboard itself. Same origin, no third-party trust.
+//
+// - body wrapper: Phase B switches from a centered max-w wrapper to a full-bleed
+//   `.app-shell` grid. Routes that need the top bar (the home page) emit it as
+//   part of `body`; partials (e.g. /tasks/list) emit just the inner HTML and the
+//   .app-shell wrapper is a no-op for them.
 export function layout(opts: { title: string; body: string }): string {
   return `<!doctype html>
 <html lang="en">
@@ -28,8 +33,8 @@ export function layout(opts: { title: string; body: string }): string {
           integrity="sha384-fw+eTlCc7suMV/1w/7fr2/PmwElUIt5i82bi+qTiLXvjRXZ2/FkiTNA/w0MhXnGI"
           crossorigin="anonymous"></script>
 </head>
-<body class="bg-zinc-950 text-zinc-100 font-mono min-h-screen">
-  <main class="max-w-6xl mx-auto p-6">${opts.body}</main>
+<body>
+  <div class="app-shell">${opts.body}</div>
 </body>
 </html>`
 }

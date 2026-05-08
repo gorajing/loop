@@ -107,10 +107,18 @@ function pathQuery(absolutePath: string): string {
 
 /**
  * Render the browse panel partial for `currentPath`, where `matchingRoot` is
- * the allowlisted root that contains it. The breadcrumb shows segments above
- * the root as plain text (so the user cannot click their way out of the
- * allowlist), root + descendant segments above the leaf as clickable buttons,
- * and the leaf as plain text.
+ * the allowlisted root that contains it.
+ *
+ * Layout uses the design's `.crumbs` + `.modal-row` shape:
+ *  - Breadcrumbs: clickable for root + descendants above the leaf, plain text
+ *    for segments above the root and the leaf itself. The leaf carries
+ *    data-current="true" so it picks up the bold "you are here" styling.
+ *  - Subdirectory rows: `<div class="modal-row" data-dir="true">` with an
+ *    icon, name, and arrow. Each row has hx-get to navigate into itself.
+ *
+ * The selected-path is shown in the modal foot (rendered in ui.ts), so this
+ * partial just exposes `data-current-path` on the outer wrapper for the
+ * MutationObserver in ui.ts to pick up.
  */
 function renderBrowsePartial(currentPath: string, matchingRoot: string): string {
   // Subdirectories only, sorted, dotfiles filtered.
@@ -132,60 +140,99 @@ function renderBrowsePartial(currentPath: string, matchingRoot: string): string 
   const rootDepth = rootSegs.length // number of segments matchingRoot itself occupies
 
   const crumbs: string[] = []
+  // Special case: matchingRoot === '/' (filesystem root). With root='/',
+  // segs from currentPath strips the leading slash and produces 0..N entries.
+  // A path of just '/' yields an empty segs array, which would render an
+  // empty breadcrumb — leaving no visible "you're at the root" indicator and
+  // no way back from descendants. Always emit a leading '/' crumb in that
+  // case: it's the leaf when currentPath === '/', otherwise clickable to
+  // navigate back.
+  if (matchingRoot === sep) {
+    if (currentPath === sep) {
+      // Same accessibility rationale as the leaf case below: a button
+      // without hx-get is focusable-but-inert, so render the current `/`
+      // crumb as a span that sits outside the tab order.
+      crumbs.push(`<span class="crumb" data-current="true">/</span>`)
+    } else {
+      crumbs.push(
+        `<button type="button" class="crumb"`
+          + ` hx-get="/api/browse?path=${pathQuery(sep)}"`
+          + ` hx-target="#browse-panel" hx-swap="innerHTML">/</button>`,
+      )
+    }
+  }
   let accum = ''
   for (let i = 0; i < segs.length; i++) {
     const seg = segs[i]!
     accum += sep + seg
     const isLeaf = i === segs.length - 1
-    // Segments STRICTLY above the root are not clickable: index < rootDepth - 1
-    // means the segment is a parent of the root segment itself. Index ===
-    // rootDepth - 1 is the root segment, which IS clickable when it isn't the
-    // current leaf.
     const isAboveRoot = i < rootDepth - 1
     const escapedSeg = escapeHtml(seg)
-    if (isAboveRoot || isLeaf) {
-      crumbs.push(`<span>${escapedSeg}</span>`)
+    // Separator between crumbs. With matchingRoot==='/', we emitted a leading
+    // '/' crumb above; subsequent segments need separators too. Without
+    // matchingRoot==='/', segments only need separators between themselves.
+    if (matchingRoot === sep || i > 0) crumbs.push(`<span class="crumb-sep">/</span>`)
+    if (isAboveRoot) {
+      // Above-the-root segments: plain non-clickable text. We still wrap in
+      // a span so the styling is uniform with sibling crumbs.
+      crumbs.push(`<span class="crumb" style="cursor: default; pointer-events: none">${escapedSeg}</span>`)
+    } else if (isLeaf) {
+      // Current leaf: <span>, NOT <button>. The button form would be
+      // focusable but does nothing on Enter/Space (no hx-get), and the
+      // hover styles would mislead the user into thinking it's actionable.
+      // <span> sits naturally outside the tab order.
+      crumbs.push(`<span class="crumb" data-current="true">${escapedSeg}</span>`)
     } else {
       crumbs.push(
-        `<button type="button" class="text-blue-400 hover:underline"`
+        `<button type="button" class="crumb"`
           + ` hx-get="/api/browse?path=${pathQuery(accum)}"`
           + ` hx-target="#browse-panel" hx-swap="innerHTML">${escapedSeg}</button>`,
       )
     }
   }
-  const breadcrumbHtml = crumbs.join(' / ')
+  const breadcrumbHtml = crumbs.join('')
 
-  // Up button: only when we're not already at the matching root. Stops the
-  // user from navigating above the allowlist boundary.
-  let upButton = ''
-  if (currentPath !== matchingRoot) {
-    const parent = dirname(currentPath)
-    upButton =
-      `<button type="button" class="text-zinc-400 hover:text-zinc-100 mb-2"`
-      + ` hx-get="/api/browse?path=${pathQuery(parent)}"`
-      + ` hx-target="#browse-panel" hx-swap="innerHTML">&uarr; Up</button>`
-  }
-
+  // Subdirectory rows. Each row navigates into itself via hx-get on click.
   const subdirsHtml = children.length === 0
-    ? `<li class="text-zinc-500 italic">(no subdirectories)</li>`
+    ? `<div class="modal-row" style="cursor: default; color: var(--color-text-faint); font-style: italic">
+         <span class="icon">·</span>
+         <span class="name">(no subdirectories)</span>
+         <span></span>
+       </div>`
     : children.map((name) => {
         // Avoid emitting `//foo` if currentPath happens to be `/`.
         const childPath = currentPath === sep ? sep + name : currentPath + sep + name
         const escapedName = escapeHtml(name)
-        return `<li>`
-          + `<button type="button" class="block w-full text-left px-2 py-1 hover:bg-zinc-800 rounded"`
+        // <button> instead of <div>: keeps the row in tab order and lets
+        // Enter/Space activate navigation. Earlier markup used a <div> with
+        // hx-get only, which made the modal unreachable for keyboard-only
+        // users (the modal could open but you couldn't drill into folders).
+        // CSS for .modal-row already strips button defaults (background,
+        // border, font) so the visual treatment is identical.
+        return `<button type="button" class="modal-row" data-dir="true"`
           + ` hx-get="/api/browse?path=${pathQuery(childPath)}"`
-          + ` hx-target="#browse-panel" hx-swap="innerHTML">${escapedName}/</button>`
-          + `</li>`
+          + ` hx-target="#browse-panel" hx-swap="innerHTML">`
+          + `<span class="icon">&#9656;</span>`
+          + `<span class="name">${escapedName}/</span>`
+          + `<span class="arrow">&rarr;</span>`
+          + `</button>`
       }).join('')
 
   return `<div class="browse-panel" data-current-path="${escapeHtml(currentPath)}">`
-    + `<div class="text-xs text-zinc-400 mb-2">${breadcrumbHtml}</div>`
-    + `${upButton}`
-    + `<ul class="space-y-1 max-h-64 overflow-y-auto">${subdirsHtml}</ul>`
+    + `<div class="crumbs">${breadcrumbHtml}</div>`
+    + `<div class="modal-body">${subdirsHtml}</div>`
     + `</div>`
 }
 
 function emptyMessage(text: string): string {
-  return `<div class="browse-panel text-zinc-500 italic p-3">${escapeHtml(text)}</div>`
+  return `<div class="browse-panel" data-current-path="">`
+    + `<div class="crumbs"></div>`
+    + `<div class="modal-body">`
+    + `<div class="modal-row" style="cursor: default; color: var(--color-text-faint); font-style: italic">`
+    + `<span class="icon">·</span>`
+    + `<span class="name">${escapeHtml(text)}</span>`
+    + `<span></span>`
+    + `</div>`
+    + `</div>`
+    + `</div>`
 }
